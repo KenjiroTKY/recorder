@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -53,6 +55,8 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
     val missingIds by viewModel.missingIds.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     var pendingDelete by remember { mutableStateOf<RecordingMetadata?>(null) }
+    var pendingUnlock by remember { mutableStateOf<RecordingMetadata?>(null) }
+    var lockedDeleteBlocked by remember { mutableStateOf<RecordingMetadata?>(null) }
 
     Scaffold(
         topBar = {
@@ -96,7 +100,22 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
                         }
                     },
                     onSeek = { viewModel.seekTo(it) },
-                    onDelete = { pendingDelete = recording }
+                    onToggleLock = {
+                        // ロック付与は即時・確認なし。アンロックは確認ダイアログを挟む(SPEC.md 3.10)。
+                        if (recording.locked) {
+                            pendingUnlock = recording
+                        } else {
+                            viewModel.setLocked(recording, true)
+                        }
+                    },
+                    onDelete = {
+                        // ロック中は削除確認ダイアログの前段でブロックし、アンロックへ誘導する(SPEC.md 3.10)。
+                        if (recording.locked) {
+                            lockedDeleteBlocked = recording
+                        } else {
+                            pendingDelete = recording
+                        }
+                    }
                 )
                 Divider()
             }
@@ -158,6 +177,34 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
             text = { Text("「$displayName」の削除中にエラーが発生しました。時間をおいて再試行してください。") }
         )
     }
+
+    pendingUnlock?.let { recording ->
+        AlertDialog(
+            onDismissRequest = { pendingUnlock = null },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.setLocked(recording, false)
+                    pendingUnlock = null
+                }) { Text("ロックを解除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnlock = null }) { Text("キャンセル") }
+            },
+            title = { Text("ロックを解除しますか？") },
+            text = { Text("「${recording.displayName}」の削除保護を解除します。解除後はこの録音を削除できるようになります。") }
+        )
+    }
+
+    lockedDeleteBlocked?.let { recording ->
+        AlertDialog(
+            onDismissRequest = { lockedDeleteBlocked = null },
+            confirmButton = {
+                TextButton(onClick = { lockedDeleteBlocked = null }) { Text("閉じる") }
+            },
+            title = { Text("削除できません") },
+            text = { Text("「${recording.displayName}」はロック中のため削除できません。先にカギアイコンからロックを解除してください。") }
+        )
+    }
 }
 
 @Composable
@@ -170,6 +217,7 @@ private fun RecordingRow(
     onVerify: () -> Unit,
     onPlayPauseToggle: () -> Unit,
     onSeek: (Long) -> Unit,
+    onToggleLock: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isCurrent = playbackState.playingId == recording.id
@@ -207,6 +255,13 @@ private fun RecordingRow(
                 readOnlyStatusLabel(recording.readOnlyStatus)?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall)
                 }
+                if (recording.locked) {
+                    Text(
+                        "削除保護: ロック中",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
             IconButton(onClick = onPlayPauseToggle, enabled = !isMissing) {
                 Icon(
@@ -218,6 +273,13 @@ private fun RecordingRow(
                 CertificateStatus.ISSUED -> TextButton(onClick = onVerify) { Text("検証") }
                 CertificateStatus.FAILED, CertificateStatus.PENDING -> TextButton(onClick = onRetryCertificate) { Text("再試行") }
                 CertificateStatus.NONE -> Unit
+            }
+            IconButton(onClick = onToggleLock, enabled = !isDeleting) {
+                Icon(
+                    if (recording.locked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                    contentDescription = if (recording.locked) "ロック解除（削除保護中）" else "ロック（削除から保護）",
+                    tint = if (recording.locked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             IconButton(onClick = onDelete, enabled = !isDeleting) {
                 Icon(Icons.Filled.Delete, contentDescription = "削除")

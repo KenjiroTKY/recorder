@@ -52,6 +52,19 @@ class RecordingRepository(private val context: Context) {
         persist()
     }
 
+    /**
+     * 録音の削除保護(ロック)フラグを更新する(SPEC.md 3.10)。
+     * 論理フラグのみを書き換え、実ファイル属性やSAF権限は変更しない。
+     */
+    @Synchronized
+    fun setLocked(id: String, locked: Boolean) {
+        val updated = RecordingLock.apply(_recordings.value, id, locked)
+        if (updated != _recordings.value) {
+            _recordings.value = updated
+            persist()
+        }
+    }
+
     @Synchronized
     fun removeRecording(id: String) {
         _recordings.value = _recordings.value.filterNot { it.id == id }

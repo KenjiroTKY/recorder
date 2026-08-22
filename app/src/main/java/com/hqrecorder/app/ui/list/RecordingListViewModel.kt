@@ -9,6 +9,7 @@ import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.certificate.CertificateVerifier
 import com.hqrecorder.app.certificate.VerificationResult
 import com.hqrecorder.app.certificate.custody.CustodyAction
+import com.hqrecorder.app.storage.RecordingLock
 import com.hqrecorder.app.storage.RecordingMetadata
 import com.hqrecorder.app.storage.SafStorageManager
 import kotlinx.coroutines.Dispatchers
@@ -194,9 +195,21 @@ class RecordingListViewModel(application: Application) : AndroidViewModel(applic
         _verificationResult.value = null
     }
 
+    /**
+     * 録音の削除保護(ロック)を付与/解除する(SPEC.md 3.10)。
+     * 論理フラグのみを更新し、実ファイル属性やSAF権限は変更しない。
+     * 誤削除防止が目的でありChain of Custody(3.6)ログには記録しない。
+     */
+    fun setLocked(recording: RecordingMetadata, locked: Boolean) {
+        repo.setLocked(recording.id, locked)
+    }
+
     /** 録音本体・関連サイドカーファイルの削除を実行する(SPEC.md 3.7 / DESIGN.md 4.8)。 */
     fun deleteRecording(recording: RecordingMetadata) {
         if (_deletingId.value != null) return
+        // 削除保護(ロック)中の録音は削除しない。UI側でもガードするが安全のため二重に防ぐ(SPEC.md 3.10)。
+        val current = repo.findById(recording.id) ?: recording
+        if (!RecordingLock.canDelete(current)) return
         if (_playbackState.value.playingId == recording.id) stopPlayback()
         _deletingId.value = recording.id
         viewModelScope.launch {

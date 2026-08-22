@@ -62,9 +62,11 @@ data class RecordingMetadata(
   certificateStatus: String,            // NONE / PENDING / ISSUED / FAILED
   certificateFileUri: String? = null,
   certificateIssuedAtEpochMs: Long? = null,
-  certificateTsaUrl: String? = null
+  certificateTsaUrl: String? = null,
+  locked: Boolean = false               // 削除保護(ロック)フラグ。SPEC.md 3.10 / 4.10節
 )
 ```
+`locked` は削除保護(ロック)の論理フラグ（SPEC.md 3.10）。`readOnlyStatus`（実ファイル属性の読み取り専用化、9.6）とは独立した別概念で、ロックの付与・解除では実ファイル属性やSAF権限は変更しない。デフォルト `false`、新規録音・フォルダ走査でのインポート録音（3.9）はいずれも未ロック。
 
 ### AppSettings（settings/AppSettings.kt）
 DataStore Preferencesに保存: 選択中の音質、保存先フォルダURI、電子証明書有効/無効、TSA URL、TSA認証ヘッダ、録音感度（ゲイン、`gainDb: Float`、デフォルト`0.0f`、格納可能範囲`-24.0f`〜`40.0f`。実際に適用される上限は録音開始時のソース選択に応じて`24.0f`/`40.0f`に制限される、4.9節参照）。TSA URLの初期値は`AppSettings.DEFAULT_TSA_URL`（FreeTSA.org、`https://freetsa.org/tsr`）とし、未設定のままでも電子証明書機能を有効化するだけで動作確認できるようにする（SPEC.md 3.5参照。設定画面から任意のTSAへ変更可能）。
@@ -128,6 +130,17 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 6. クリップ有無は`AudioLevel`に`clipped: Boolean`フィールドを追加して`RecorderListener.onLevel()`経由でUIへ伝搬し、`LevelMeterRow`が警告表示（赤枠等）を行う。警告は直近の`onLevel`コールバック（約100ms間隔）単位の簡易フラグとし、統計・履歴は保持しない（SPEC.md 3.8参照）
 7. `GainProcessor.autoReduceGainDb(currentGainDb, clipped, stepDb = AUTO_REDUCTION_STEP_DB)`（純粋関数、ユニットテスト対象）が、`clipped=true`の場合のみ`currentGainDb`から`stepDb`（デフォルト3dB）を引いた値を`MIN_GAIN_DB`でクランプして返す。`StereoAudioRecorder.readLoop()`は`autoGainReductionEnabled`（`@Volatile`、`setAutoGainReductionEnabled()`で設定）が有効かつ`applyGainShort/Float`が`clipped=true`を返した場合にこの関数を呼び、戻り値が変化した場合のみ内部の`gainDb`を更新して`RecorderListener.onGainAutoReduced(newGainDb)`を通知する。連続する複数バッファでの過剰な追従を避けるため、直近の自動低減から`AUTO_REDUCTION_COOLDOWN_MS`（500ms）以内は再度の自動低減をスキップする（SPEC.md 3.8参照）
 8. `RecordingService`（`RecorderListener`実装）は`onGainAutoReduced(newGainDb)`受信時に`SettingsRepository.updateGainDb(newGainDb)`を呼びDataStoreへ永続化する。これは4.の`settingsFlow`購読ループを経由して`SettingsScreen`のスライダー表示にも反映される（スライダー操作時と同じ経路をそのまま利用するため、UIとレコーダー間の状態は自動低減時も単一の真実源＝DataStoreに収束する）。自動低減の有効/無効自体も`AppSettings.autoGainReductionEnabled`として同じ`settingsFlow`購読ループで`StereoAudioRecorder.setAutoGainReductionEnabled()`に伝搬される
+
+### 4.10 録音の削除保護（ロック）（SPEC.md 3.10）
+
+1. `RecordingMetadata`に論理フラグ`locked: Boolean`（デフォルト`false`、3節）を追加する。ロックの実体はこのフラグのみで、実ファイル属性やSAF権限（9.6の読み取り専用化）は一切変更しない。全SAFプロバイダで一様に動作し、アンロックも確実に行える
+2. ロックのドメインロジックはAndroid非依存の純粋オブジェクト`storage/RecordingLock`に分離（ユニットテスト対象）。`canDelete(recording)`はロック中なら`false`を返し、`apply(recordings, id, locked)`は対象IDのフラグを更新した新リストを返す（対象なし／変化なしなら等価なリストを返す）
+3. `RecordingRepository.setLocked(id, locked)`は`RecordingLock.apply()`でリストを更新し、内容が変化した場合のみ`recordings_index.json`へ永続化する。付与・解除ともこの経路のみを使う
+4. `RecordingListScreen`の`RecordingRow`に**常設のカギアイコン**（`Icons.Filled.Lock`／`LockOpen`）を配置し、アイコン自体がトグルを兼ねる（オーバーフローメニューには隠さない）。ロック中は施錠アイコン＋「削除保護: ロック中」ラベルで状態を明示する
+5. ロック付与は確認なしで即時（`viewModel.setLocked(recording, true)`）。**アンロックは確認ダイアログ**を挟んでから`setLocked(recording, false)`を呼ぶ（誤操作による保護解除→誤削除を防止）
+6. ロック中の削除は、削除確認ダイアログの前段でブロックする。`onDelete`はロック中なら削除ダイアログを開かず「ロック中のため削除できません」旨の案内ダイアログを表示しアンロックへ誘導する。加えて`RecordingListViewModel.deleteRecording()`でも`RecordingLock.canDelete()`で二重にガードし、UIを迂回しても削除されないようにする
+7. 本機能は誤削除防止が目的であり、3.6のChain of Custody（非改ざん・真正性証明）とは目的が異なるため、ロック／アンロック操作は`CustodyLogManager`へ記録しない（`deleteRecording`成功時の`DELETED`記録は4.8のまま維持）
+8. 保持先の制約（SPEC.md 3.10）: ロック状態はアプリ内インデックスにのみ存在するため、アプリ再インストール／データ消去や、クラウド同期フォルダを共有する別端末では引き継がれない。3.9のフォルダ走査でインポートされた録音も未ロック扱い（`RecordingFolderScanner`は`locked`を指定せずデフォルト`false`のまま生成）
 
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
