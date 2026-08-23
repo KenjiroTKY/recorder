@@ -68,6 +68,18 @@ class RecordingController(private val appContext: Context) {
         }
     }
 
+    /** 録音せずレベル確認だけを行うモニタリングを開始する（SPEC.md 3.12、issue #31）。Foreground Service化は行わない。 */
+    fun startMonitoring(quality: AudioQuality, preferUnprocessed: Boolean) {
+        scope.launch {
+            if (!bound) bind()
+            connectedSignal.await()
+            service?.startMonitoring(quality, preferUnprocessed)
+        }
+    }
+
+    /** モニタリングを録音開始せずに終了する（SPEC.md 3.12）。 */
+    fun stopMonitoring() { service?.stopMonitoring() }
+
     fun startRecording(quality: AudioQuality, folderUri: Uri, preferUnprocessed: Boolean) {
         val intent = Intent(appContext, RecordingService::class.java)
         ContextCompat.startForegroundService(appContext, intent)

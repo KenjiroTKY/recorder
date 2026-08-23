@@ -169,6 +169,15 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 4. `LevelMeterRow`は`leftClipped`/`rightClipped`をそのままバーの色（`MaterialTheme.colorScheme.error`）に反映し、`leftClipCount`/`rightClipCount`をL/Rラベル横に数値表示する。Composable自体は保持・タイマー管理を行わず、渡された状態をそのまま描画するだけの薄い層とする
 5. クリッピング時自動ゲイン低減（4.9節）が実際に作動したことは、`RecordingUiState.autoGainReductionDb: Float?`（`RecordingService.onGainAutoReduced()`で設定）で表現する。`SettingsViewModel.autoGainReductionNotice`（`RecordingController.uiState`由来）を`SettingsScreen`のゲインスライダー直下でラベル表示する。次に自動低減が発生すると値が更新され、ユーザーが`SettingsViewModel.setGainDb()`でスライダーを手動操作すると`RecordingController.clearAutoGainReductionNotice()` → `RecordingService.clearAutoGainReductionNotice()`経由で`null`に戻り、ラベルが消える（時間経過による自動消去は行わない）
 
+### 4.13 録音前の音量確認モニタリング機能（SPEC.md 3.12、issue #31）
+
+1. `RecordingState`に`MONITORING`を追加。`StereoAudioRecorder.start()`は`workDir`を`File?`（nullable）に変更し、`workDir == null`のときは`monitorOnly = true`として`AudioFileWriter`（`writer`）を生成せず、区間ハッシュチェーン用の`chainThread`も起動しない。`readLoop()`のマイク入力取得・`GainProcessor`によるゲイン適用・`ClippingTracker`によるクリッピング検出（4.12節）・`onLevel()`エミットは通常録音と共通のコードパスをそのまま通り、`writer`が`null`であるぶんファイル書き込み系の呼び出し（`writer?.writeShortFrame`等の安全呼び出し）のみが自然に無効化される
+2. **シームレスな録音移行**: `start()`のファイル出力初期化部分を`beginFileOutput()`（`writer`生成・`openNewPart()`・`chainThread`起動）へ切り出し、モニタリング用の新規公開メソッド`beginRecordingFromMonitoring(workDir, baseFileName)`から呼び出せるようにした。これにより`AudioRecord`・`readThread`は再起動せず、同一セッションのまま録音へ移行できる（音切れなし）。`leftClipTracker`/`rightClipTracker`・`gainDb`は`start()`時のみ`reset()`／再設定されるため、`beginRecordingFromMonitoring()`経由の移行では引き継がれる（リセットされない）
+3. `beginFileOutput()`はモニタリングを開始した`RecordingService`側の呼び出しスレッド（`serviceScope`、`readThread`とは別スレッド）から呼ばれ得るため、`writer`・`chainRecorder`フィールドを`@Volatile`にしてスレッド間の可視性を保証している（`currentPartFilePath`は元から`@Volatile`）。`openNewPart()`内で`writer`→`chainRecorder`→`currentPartFilePath`の順に代入することで、`readLoop()`/`chainCheckpointLoop()`側が更新後の`currentPartFilePath`を観測した時点で先行する`writer`/`chainRecorder`の書き込みも安全に可視化される（Safe Publicationパターン）
+4. `RecordingService.startMonitoring()`は`startForeground()`・`acquireWakeLock()`を呼ばない（Foreground Service化しない、SPEC.md 3.12）。`startRecording()`は現在の状態が`MONITORING`なら`beginRecordingFromMonitoring()`（新規メソッド）へ分岐し、そうでなければ従来どおり新規`StereoAudioRecorder`を生成する。移行時のファイル名の品質タグは、渡された`quality`引数ではなく`StereoAudioRecorder.activeQuality`（モニタリング開始時に確定した値）を使い、`AudioRecord`のサンプルレート等との不整合を防ぐ
+5. **画面非表示での自動停止**: Foreground Service化しないため、ホーム画面がフォアグラウンドで可視である間のみ動作する前提とする。`HomeScreen`は`LocalLifecycleOwner`の`Lifecycle.Event.ON_STOP`（アプリのバックグラウンド化・画面消灯）と、Composableの`onDispose`（他画面への遷移によりHome画面がコンポジションから外れる場合。`HomeViewModel`自体はNav Composeのバックスタックに残るため`onCleared()`では検知できない）の両方で`HomeViewModel.stopMonitoring()`を呼ぶ。`RecordingService.stopMonitoring()`は現在の状態が`MONITORING`でなければ何もしないため、録音中（Foreground Service動作中）に誤って停止させることはない
+6. モニタリング中のゲインスライダーは`HomeScreen`内に`GainSliderSection`として実装し、`SettingsScreen`のスライダーと同じ`AppSettings.gainDb`（`HomeViewModel.setGainDb()` → `SettingsRepository.updateGainDb()`）を操作する。両画面はどちらも`SettingsRepository.settingsFlow`を購読するため、一方の操作がもう一方にも即座に反映される
+
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
 | 項目 | 採用した設計 | 理由 |
@@ -183,6 +192,7 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 | クリッピング検知の粒度 | L/Rチャンネル別に、1秒間の赤色化保持（`ClippingTracker.isActive`）と録音単位の累積回数（`ClippingTracker.count`）のみを保持し、ピーク値やサンプル単位の詳細な統計・ログまでは保持しない（issue #32で回数表示を追加、4.12節） | 当初（issue #26）はバッファ単位の簡易フラグのみで十分と判断したが、ユーザーからクリッピングの発生頻度を把握したいという要望（issue #32）を受け、実装・検証コストの低い「回数カウント＋一定時間の赤色化保持」までは拡張し、サンプル単位のピーク値等の詳細統計は引き続きユースケースに対して過剰と判断した。 |
 | 入力ソース優先順位の切替トリガー | 独立した「生音優先/動画マイク優先」トグルを新設せず、既存の`AppSettings.certificateEnabled`（電子証明書付与ON/OFF）をそのままソース選択のトリガーに流用する | 電子証明書は証拠性を重視するユーザーが有効化する設定であり、「証拠性のためAGC非適用の生音が欲しい」というニーズと一致する。新規トグルによるUIの複雑化・設定間の不整合（証明書はONだがCAMCORDER優先、等）を避けた。 |
 | クリッピング時の自動ゲイン低減の追従方式 | クリップ検出のたびに固定ステップ(3dB)で下げるシンプルな比例なしの制御とし、500msのクールダウンのみで過剰追従を防ぐ。ゲインを自動で上げ直す機構は持たない | 本格的なAGC（ピーク検出の平滑化、リリースタイムを持つ復帰制御等）は実装・検証コストが高く、MVPでは「音割れの致命的な悪化を防ぐ」という目的に対して過剰と判断した。上げ直しを自動化しないのは、無音区間明けの急な大声等で意図せずゲインが上がり再度クリップする振動を避けるため。ユーザーが手動で上げ直す操作は引き続き可能（SPEC.md 3.8参照）。 |
+| 音量確認モニタリングのバックグラウンド継続（issue #31） | Foreground Service化・WakeLock取得を行わず、ホーム画面がフォアグラウンド表示中のみ動作させる（画面非表示で自動停止、4.13節） | 録音ファイルを生成しない一時的な事前チェック用途であり、本番録音（3.4）のような画面オフ長時間動作の要件はない。常時通知やWakeLockを避けることで実装・UI双方をシンプルに保てる。バックグラウンド継続が必要な用途が今後出てきた場合の拡張ポイントとして`beginFileOutput()`/`beginRecordingFromMonitoring()`の分離構造を用意してある。 |
 
 ## 6. 権限とマニフェスト
 

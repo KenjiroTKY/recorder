@@ -44,6 +44,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeRecording() = controller.resume()
     fun stopRecording() = controller.stop()
 
+    /** 録音せずレベル確認だけを行うモニタリングを開始する（SPEC.md 3.12、issue #31）。保存先フォルダ未設定でも可能。 */
+    fun startMonitoring() {
+        controller.startMonitoring(settings.value.quality, settings.value.certificateEnabled)
+    }
+
+    /** モニタリング中にホーム画面が非表示になった場合等に呼ばれる（SPEC.md 3.12）。モニタリング中でなければ何もしない。 */
+    fun stopMonitoring() = controller.stopMonitoring()
+
+    /** モニタリング中にホーム画面へ直接表示するゲインスライダー用（SPEC.md 3.12）。設定画面のスライダーと値を共有する。 */
+    fun setGainDb(db: Float) {
+        controller.clearAutoGainReductionNotice()
+        viewModelScope.launch { settingsRepository.updateGainDb(db) }
+    }
+
     override fun onCleared() {
         super.onCleared()
         controller.unbind()

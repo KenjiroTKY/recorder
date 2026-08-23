@@ -37,7 +37,10 @@ class StereoAudioRecorder(
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
 
-    private var writer: AudioFileWriter? = null
+    // ファイル書き込み開始(beginFileOutput)は録音スレッド(readThread)とは別スレッドから
+    // 呼ばれ得るため(モニタリングからのシームレス移行、SPEC.md 3.12)、readLoop/chainCheckpointLoopから
+    // 参照するwriter/chainRecorderはvolatileにしてスレッド間の可視性を保証する。
+    @Volatile private var writer: AudioFileWriter? = null
     private var effectiveChannelCount = 2
     private var effectiveEncoding = AudioFormat.ENCODING_PCM_16BIT
     private var quality: AudioQuality = AudioQuality.STANDARD_WAV
@@ -45,7 +48,10 @@ class StereoAudioRecorder(
     private var partIndex = 1
     private var baseFileName = "recording"
 
-    private var chainRecorder: IntervalHashChainRecorder? = null
+    // trueの間はwriter/chainThreadを持たず、ファイルを一切書き込まない（SPEC.md 3.12、issue #31）。
+    @Volatile private var monitorOnly = false
+
+    @Volatile private var chainRecorder: IntervalHashChainRecorder? = null
     @Volatile private var currentPartFilePath: String = ""
     @Volatile private var gainDb: Float = GainProcessor.DEFAULT_GAIN_DB
     @Volatile private var maxGainDb: Float = GainProcessor.MAX_GAIN_DB
@@ -58,6 +64,9 @@ class StereoAudioRecorder(
 
     val isStereo: Boolean get() = effectiveChannelCount == 2
 
+    /** モニタリング中の録音品質。実録音へのシームレス移行(SPEC.md 3.12)でファイル名の品質タグ整合に使う。 */
+    val activeQuality: AudioQuality get() = quality
+
     /** 録音感度（ゲイン）を設定する。録音中でも次の読み取りバッファから即座に反映される(SPEC.md 3.8)。 */
     fun setGainDb(db: Float) {
         gainDb = GainProcessor.clampGainDb(db, maxGainDb)
@@ -69,16 +78,19 @@ class StereoAudioRecorder(
     }
 
     /**
+     * @param workDir nullの場合はファイルを一切書き込まないモニタリング専用モード（[monitorOnly]、SPEC.md 3.12）で
+     * 起動する。マイク入力・ゲイン適用・クリッピング検出・レベルメーターは通常の録音と同一のロジックで動作する。
      * @param preferUnprocessed trueの場合、証拠性を優先しAGC非適用のUNPROCESSEDソースを優先取得する
      * （電子証明書付与時。SPEC.md 3.1/3.8）。falseの場合は動画撮影と同様のCAMCORDERソースを優先し、
      * 実用的な録音音量を確保する。いずれも端末非対応時は他ソースへ自動フォールバックする。
      */
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    fun start(quality: AudioQuality, workDir: File, baseFileName: String, preferUnprocessed: Boolean) {
+    fun start(quality: AudioQuality, workDir: File?, baseFileName: String = "", preferUnprocessed: Boolean) {
         this.quality = quality
         this.workDir = workDir
         this.baseFileName = baseFileName
         this.partIndex = 1
+        this.monitorOnly = workDir == null
         this.maxGainDb = GainProcessor.maxGainDb(preferUnprocessed)
         this.gainDb = GainProcessor.clampGainDb(gainDb, maxGainDb)
         leftClipTracker.reset()
@@ -92,8 +104,9 @@ class StereoAudioRecorder(
         effectiveChannelCount = channelCount
         effectiveEncoding = encoding
 
-        writer = createWriter(quality, effectiveEncoding)
-        openNewPart()
+        if (!monitorOnly) {
+            beginFileOutput()
+        }
 
         record.startRecording()
         running.set(true)
@@ -103,6 +116,24 @@ class StereoAudioRecorder(
             priority = Thread.MAX_PRIORITY
             start()
         }
+    }
+
+    /**
+     * モニタリング中([monitorOnly])のAudioRecordセッションをそのまま実録音へシームレスに切り替える
+     * （SPEC.md 3.12、issue #31）。AudioRecord・読み取りスレッドは再起動せず、調整済みのゲイン値と
+     * 3.8.1のクリッピング累積カウント・赤色化状態も引き継ぐ（リセットしない）。
+     */
+    fun beginRecordingFromMonitoring(workDir: File, baseFileName: String) {
+        this.workDir = workDir
+        this.baseFileName = baseFileName
+        this.partIndex = 1
+        beginFileOutput()
+    }
+
+    private fun beginFileOutput() {
+        monitorOnly = false
+        writer = createWriter(quality, effectiveEncoding)
+        openNewPart()
         chainThread = Thread(::chainCheckpointLoop, "StereoAudioRecorder-Chain").apply {
             priority = Thread.MIN_PRIORITY
             isDaemon = true
