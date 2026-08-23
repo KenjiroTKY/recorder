@@ -51,6 +51,7 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
     val settings by viewModel.settings.collectAsState()
     val folderStatus by viewModel.folderStatus.collectAsState()
     val isRecordingInProgress by viewModel.isRecordingInProgress.collectAsState()
+    val autoGainReductionNotice by viewModel.autoGainReductionNotice.collectAsState()
     var tsaUrlField by remember(settings.tsaUrl) { mutableStateOf(settings.tsaUrl) }
     var newCaPemField by remember { mutableStateOf("") }
 
@@ -161,6 +162,13 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
                         valueRange = GainProcessor.MIN_GAIN_DB..maxGainDb,
                         steps = (maxGainDb - GainProcessor.MIN_GAIN_DB).roundToInt() - 1
                     )
+                    autoGainReductionNotice?.let { reducedToDb ->
+                        Text(
+                            "クリッピングにより自動調整されました（現在 ${"%+.0f".format(reducedToDb)} dB）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
 

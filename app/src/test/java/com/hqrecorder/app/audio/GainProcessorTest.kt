@@ -104,4 +104,57 @@ class GainProcessorTest {
         val reduced = GainProcessor.autoReduceGainDb(GainProcessor.MIN_GAIN_DB + 1f, clipped = true)
         assertEquals(GainProcessor.MIN_GAIN_DB, reduced, 0.0001f)
     }
+
+    // issue #32 / SPEC.md 3.8.1: L/Rチャンネル別のクリップ検出（レベルメーターの赤色化・回数表示に使用）。
+
+    @Test
+    fun applyGainShort_perChannel_onlyLeftClips_reportsLeftOnly() {
+        // stereo interleaved: [L, R] = [32000(clips at +12dB), 100(no clip)]
+        val buffer = shortArrayOf(32000, 100)
+        val result = GainProcessor.applyGainShort(buffer, buffer.size, channelCount = 2, gainDb = 12f)
+        assertTrue(result.leftClipped)
+        assertFalse(result.rightClipped)
+        assertTrue(result.anyClipped)
+    }
+
+    @Test
+    fun applyGainShort_perChannel_onlyRightClips_reportsRightOnly() {
+        val buffer = shortArrayOf(100, 32000)
+        val result = GainProcessor.applyGainShort(buffer, buffer.size, channelCount = 2, gainDb = 12f)
+        assertFalse(result.leftClipped)
+        assertTrue(result.rightClipped)
+    }
+
+    @Test
+    fun applyGainShort_perChannel_noClip_reportsNeither() {
+        val buffer = shortArrayOf(100, 200)
+        val result = GainProcessor.applyGainShort(buffer, buffer.size, channelCount = 2, gainDb = 0f)
+        assertFalse(result.leftClipped)
+        assertFalse(result.rightClipped)
+        assertFalse(result.anyClipped)
+    }
+
+    @Test
+    fun applyGainShort_perChannel_mono_alwaysReportsAsLeft() {
+        val buffer = shortArrayOf(32000, 32000)
+        val result = GainProcessor.applyGainShort(buffer, buffer.size, channelCount = 1, gainDb = 12f)
+        assertTrue(result.leftClipped)
+        assertFalse(result.rightClipped)
+    }
+
+    @Test
+    fun applyGainFloat_perChannel_onlyLeftClips_reportsLeftOnly() {
+        val buffer = floatArrayOf(0.9f, 0.1f)
+        val result = GainProcessor.applyGainFloat(buffer, buffer.size, channelCount = 2, gainDb = 12f)
+        assertTrue(result.leftClipped)
+        assertFalse(result.rightClipped)
+    }
+
+    @Test
+    fun applyGainFloat_perChannel_onlyRightClips_reportsRightOnly() {
+        val buffer = floatArrayOf(0.1f, -0.9f)
+        val result = GainProcessor.applyGainFloat(buffer, buffer.size, channelCount = 2, gainDb = 12f)
+        assertFalse(result.leftClipped)
+        assertTrue(result.rightClipped)
+    }
 }

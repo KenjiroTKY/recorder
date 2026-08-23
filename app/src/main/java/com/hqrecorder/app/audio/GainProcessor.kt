@@ -65,4 +65,47 @@ object GainProcessor {
         }
         return clipped
     }
+
+    /**
+     * L/Rチャンネルごとのクリッピング検出用の戻り値（SPEC.md 3.8.1、issue #32）。
+     * インターリーブされたバッファの偶数インデックスをL、奇数インデックスをRとみなす
+     * （[computeLevelShort]/[computeLevelFloat]と同じ規約）。channelCountが1（モノラル）の場合はrightClippedは常にfalse。
+     */
+    data class ChannelClipResult(val leftClipped: Boolean, val rightClipped: Boolean) {
+        val anyClipped: Boolean get() = leftClipped || rightClipped
+    }
+
+    /** [applyGainShort]と同じ処理をL/Rチャンネル別のクリップ有無付きで行う（SPEC.md 3.8.1）。 */
+    fun applyGainShort(buffer: ShortArray, length: Int, channelCount: Int, gainDb: Float): ChannelClipResult {
+        if (gainDb == 0f) return ChannelClipResult(leftClipped = false, rightClipped = false)
+        val factor = linearFactor(gainDb)
+        var leftClipped = false
+        var rightClipped = false
+        for (i in 0 until length) {
+            val amplified = buffer[i] * factor
+            val clamped = amplified.coerceIn(SHORT_MIN, SHORT_MAX)
+            if (clamped != amplified) {
+                if (channelCount == 2 && i % 2 == 1) rightClipped = true else leftClipped = true
+            }
+            buffer[i] = clamped.toInt().toShort()
+        }
+        return ChannelClipResult(leftClipped, rightClipped)
+    }
+
+    /** [applyGainFloat]と同じ処理をL/Rチャンネル別のクリップ有無付きで行う（SPEC.md 3.8.1）。 */
+    fun applyGainFloat(buffer: FloatArray, length: Int, channelCount: Int, gainDb: Float): ChannelClipResult {
+        if (gainDb == 0f) return ChannelClipResult(leftClipped = false, rightClipped = false)
+        val factor = linearFactor(gainDb)
+        var leftClipped = false
+        var rightClipped = false
+        for (i in 0 until length) {
+            val amplified = buffer[i] * factor
+            val clamped = amplified.coerceIn(-1f, 1f)
+            if (clamped != amplified) {
+                if (channelCount == 2 && i % 2 == 1) rightClipped = true else leftClipped = true
+            }
+            buffer[i] = clamped
+        }
+        return ChannelClipResult(leftClipped, rightClipped)
+    }
 }

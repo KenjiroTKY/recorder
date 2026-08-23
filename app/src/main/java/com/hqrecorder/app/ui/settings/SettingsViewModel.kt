@@ -42,6 +42,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         .map { it.state != RecordingState.IDLE }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
+    // クリッピング時自動ゲイン低減が作動したことをスライダー付近に表示するため(SPEC.md 3.8.1、issue #32)。
+    val autoGainReductionNotice: StateFlow<Float?> = recordingController.uiState
+        .map { it.autoGainReductionDb }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     val presets = AudioQuality.presets
 
     init {
@@ -88,6 +93,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGainDb(db: Float) {
+        recordingController.clearAutoGainReductionNotice()
         viewModelScope.launch { repo.updateGainDb(db) }
     }
 

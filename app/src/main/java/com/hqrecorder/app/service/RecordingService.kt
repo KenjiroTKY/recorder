@@ -56,7 +56,12 @@ data class RecordingUiState(
     val level: AudioLevel = AudioLevel(0f, 0f),
     val isStereo: Boolean = true,
     val currentFileName: String = "",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    /**
+     * クリッピング時自動ゲイン低減が実際に作動した場合の直近の適用後ゲイン値（SPEC.md 3.8.1、issue #32）。
+     * ユーザーが手動でゲインを操作するまで（[RecordingService.clearAutoGainReductionNotice]）保持し続ける。
+     */
+    val autoGainReductionDb: Float? = null
 )
 
 class RecordingService : Service(), RecorderListener {
@@ -408,8 +413,14 @@ class RecordingService : Service(), RecorderListener {
     }
 
     override fun onGainAutoReduced(newGainDb: Float) {
+        _uiState.value = _uiState.value.copy(autoGainReductionDb = newGainDb)
         val app = application as HqRecorderApp
         serviceScope.launch { app.container.settingsRepository.updateGainDb(newGainDb) }
+    }
+
+    /** ユーザーが手動でゲインスライダーを操作した際に、自動調整表示ラベルを消去する（SPEC.md 3.8.1、issue #32）。 */
+    fun clearAutoGainReductionNotice() {
+        _uiState.value = _uiState.value.copy(autoGainReductionDb = null)
     }
 
     override fun onDestroy() {
