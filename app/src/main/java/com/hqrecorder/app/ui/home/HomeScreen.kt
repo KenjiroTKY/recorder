@@ -87,7 +87,10 @@ fun HomeScreen(
                 left = uiState.level.leftPeak,
                 right = uiState.level.rightPeak,
                 isStereo = uiState.isStereo,
-                clipped = uiState.level.clipped
+                leftClipped = uiState.level.leftClipped,
+                rightClipped = uiState.level.rightClipped,
+                leftClipCount = uiState.level.leftClipCount,
+                rightClipCount = uiState.level.rightClipCount
             )
 
             Spacer(Modifier.height(32.dp))

@@ -52,6 +52,10 @@ class StereoAudioRecorder(
     @Volatile private var autoGainReductionEnabled: Boolean = false
     @Volatile private var lastAutoReduceAtMs: Long = 0L
 
+    // レベルメーターの赤色化・クリッピング回数表示用（SPEC.md 3.8.1、issue #32）。録音開始ごとにreset()する。
+    private val leftClipTracker = ClippingTracker()
+    private val rightClipTracker = ClippingTracker()
+
     val isStereo: Boolean get() = effectiveChannelCount == 2
 
     /** 録音感度（ゲイン）を設定する。録音中でも次の読み取りバッファから即座に反映される(SPEC.md 3.8)。 */
@@ -77,6 +81,8 @@ class StereoAudioRecorder(
         this.partIndex = 1
         this.maxGainDb = GainProcessor.maxGainDb(preferUnprocessed)
         this.gainDb = GainProcessor.clampGainDb(gainDb, maxGainDb)
+        leftClipTracker.reset()
+        rightClipTracker.reset()
 
         val sampleRate = quality.sampleRateHz
         val wantFloat = quality.formatType == AudioFormatType.WAV && quality.bitDepth >= 24
@@ -236,11 +242,12 @@ class StereoAudioRecorder(
                     val read = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                     if (read > 0) {
                         val frames = read / effectiveChannelCount
-                        val clipped = GainProcessor.applyGainFloat(buffer, read, gainDb)
-                        if (clipped) maybeAutoReduceGain()
+                        val clipResult = GainProcessor.applyGainFloat(buffer, read, effectiveChannelCount, gainDb)
+                        if (clipResult.anyClipped) maybeAutoReduceGain()
+                        recordClip(clipResult)
                         writer?.writeFloatFrame(buffer, frames)
                         maybeRotate()
-                        lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelFloat(buffer, read).copy(clipped = clipped) }
+                        lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelFloat(buffer, read).withClipState() }
                     }
                 }
             } else {
@@ -250,11 +257,12 @@ class StereoAudioRecorder(
                     val read = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                     if (read > 0) {
                         val frames = read / effectiveChannelCount
-                        val clipped = GainProcessor.applyGainShort(buffer, read, gainDb)
-                        if (clipped) maybeAutoReduceGain()
+                        val clipResult = GainProcessor.applyGainShort(buffer, read, effectiveChannelCount, gainDb)
+                        if (clipResult.anyClipped) maybeAutoReduceGain()
+                        recordClip(clipResult)
                         writer?.writeShortFrame(buffer, frames)
                         maybeRotate()
-                        lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelShort(buffer, read).copy(clipped = clipped) }
+                        lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelShort(buffer, read).withClipState() }
                     }
                 }
             }
@@ -270,6 +278,25 @@ class StereoAudioRecorder(
             return now
         }
         return lastEmit
+    }
+
+    /** クリップ発生チャンネルのトラッカーへ記録する（SPEC.md 3.8.1、issue #32）。 */
+    private fun recordClip(clipResult: GainProcessor.ChannelClipResult) {
+        if (!clipResult.anyClipped) return
+        val now = System.currentTimeMillis()
+        if (clipResult.leftClipped) leftClipTracker.onClip(now)
+        if (clipResult.rightClipped) rightClipTracker.onClip(now)
+    }
+
+    /** レベルメーターの赤色化状態と累積クリッピング回数を付与する（SPEC.md 3.8.1、issue #32）。 */
+    private fun AudioLevel.withClipState(): AudioLevel {
+        val now = System.currentTimeMillis()
+        return copy(
+            leftClipped = leftClipTracker.isActive(now),
+            rightClipped = rightClipTracker.isActive(now),
+            leftClipCount = leftClipTracker.count,
+            rightClipCount = rightClipTracker.count
+        )
     }
 
     private fun maybeAutoReduceGain() {

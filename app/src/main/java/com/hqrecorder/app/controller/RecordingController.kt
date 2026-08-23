@@ -81,4 +81,7 @@ class RecordingController(private val appContext: Context) {
     fun pause() { service?.pauseRecording() }
     fun resume() { service?.resumeRecording() }
     fun stop() { service?.stopRecording() }
+
+    /** 手動でのゲイン操作時に、自動ゲイン低減の通知表示を消去する（SPEC.md 3.8.1、issue #32）。 */
+    fun clearAutoGainReductionNotice() { service?.clearAutoGainReductionNotice() }
 }

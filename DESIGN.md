@@ -130,10 +130,10 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 2. `GainProcessor.maxGainDb(preferUnprocessed)`が、実際に選ばれたソースの傾向に応じたゲイン上限（CAMCORDER想定: `MAX_GAIN_DB`=+24dB、UNPROCESSED想定: `MAX_GAIN_DB_UNPROCESSED`=+40dB）を返す。`StereoAudioRecorder.start()`はこの上限を`maxGainDb`として保持し、以後の`setGainDb()`呼び出しをこの範囲にクランプする。上限は音質プリセット同様、録音開始時（＝ソース確定時）に固定される
 3. `SettingsScreen`のスライダーは`settings.certificateEnabled`を見て`valueRange`を動的に切り替え（`GainProcessor.maxGainDb(preferUnprocessed = settings.certificateEnabled)`）、UI上でも録音時に適用される上限が視覚的にわかるようにする。スライダー操作 → `SettingsViewModel.setGainDb(db)` → `SettingsRepository.updateGainDb()` で`floatPreferencesKey`によりDataStoreへ即時永続化する（保存値自体は両モードの上限のうち広い方`MAX_GAIN_DB_UNPROCESSED`でクランプし、実際の適用上限は2.の録音開始時の判定に委ねる）
 4. `RecordingController`（または`HomeViewModel`）は`SettingsRepository.settingsFlow`の`gainDb`変化を購読し、値が変わるたびに`StereoAudioRecorder.setGainDb(db)`（内部的に`@Volatile`なフィールドを更新）を呼び出す。録音中でも次の`readLoop()`反復から新しいゲイン値が即座に適用される（4.2の音質切替が録音開始時に固定されるのとは異なり、値自体はリアルタイム変更を許容する設計とした。理由は5節参照。ただし適用上限は2.の通り録音開始時点で固定）
-5. `StereoAudioRecorder.readLoop()`は読み取ったバッファに対し、`writer`への書き込みおよびレベルメーター計算(`computeLevelShort`/`computeLevelFloat`)の前段で`GainProcessor.applyGainShort(buffer, frames, channelCount, gainDb)` / `applyGainFloat(...)`（`audio/GainProcessor.kt`、Android非依存の純粋関数としてユニットテスト対象）を適用する。この関数はdB→線形係数変換（`10^(db/20)`）、係数の乗算、表現範囲（16bit: ±32767、float: ±1.0）でのハードクリップ、クリップ発生有無の判定を行い`clipped: Boolean`を返す
-6. クリップ有無は`AudioLevel`に`clipped: Boolean`フィールドを追加して`RecorderListener.onLevel()`経由でUIへ伝搬し、`LevelMeterRow`が警告表示（赤枠等）を行う。警告は直近の`onLevel`コールバック（約100ms間隔）単位の簡易フラグとし、統計・履歴は保持しない（SPEC.md 3.8参照）
-7. `GainProcessor.autoReduceGainDb(currentGainDb, clipped, stepDb = AUTO_REDUCTION_STEP_DB)`（純粋関数、ユニットテスト対象）が、`clipped=true`の場合のみ`currentGainDb`から`stepDb`（デフォルト3dB）を引いた値を`MIN_GAIN_DB`でクランプして返す。`StereoAudioRecorder.readLoop()`は`autoGainReductionEnabled`（`@Volatile`、`setAutoGainReductionEnabled()`で設定）が有効かつ`applyGainShort/Float`が`clipped=true`を返した場合にこの関数を呼び、戻り値が変化した場合のみ内部の`gainDb`を更新して`RecorderListener.onGainAutoReduced(newGainDb)`を通知する。連続する複数バッファでの過剰な追従を避けるため、直近の自動低減から`AUTO_REDUCTION_COOLDOWN_MS`（500ms）以内は再度の自動低減をスキップする（SPEC.md 3.8参照）
-8. `RecordingService`（`RecorderListener`実装）は`onGainAutoReduced(newGainDb)`受信時に`SettingsRepository.updateGainDb(newGainDb)`を呼びDataStoreへ永続化する。これは4.の`settingsFlow`購読ループを経由して`SettingsScreen`のスライダー表示にも反映される（スライダー操作時と同じ経路をそのまま利用するため、UIとレコーダー間の状態は自動低減時も単一の真実源＝DataStoreに収束する）。自動低減の有効/無効自体も`AppSettings.autoGainReductionEnabled`として同じ`settingsFlow`購読ループで`StereoAudioRecorder.setAutoGainReductionEnabled()`に伝搬される
+5. `StereoAudioRecorder.readLoop()`は読み取ったバッファに対し、`writer`への書き込みおよびレベルメーター計算(`computeLevelShort`/`computeLevelFloat`)の前段で`GainProcessor.applyGainShort(buffer, frames, channelCount, gainDb)` / `applyGainFloat(...)`（`audio/GainProcessor.kt`、Android非依存の純粋関数としてユニットテスト対象）を適用する。この関数はdB→線形係数変換（`10^(db/20)`）、係数の乗算、表現範囲（16bit: ±32767、float: ±1.0）でのハードクリップ、L/Rチャンネル別のクリップ発生有無の判定を行い`GainProcessor.ChannelClipResult(leftClipped, rightClipped)`を返す（インターリーブされたバッファの偶数インデックスをL、奇数インデックスをRとみなす。4.12節参照）
+6. クリップ有無・回数は`AudioLevel`に`leftClipped`/`rightClipped: Boolean`・`leftClipCount`/`rightClipCount: Int`フィールドを追加して`RecorderListener.onLevel()`経由でUIへ伝搬し、`LevelMeterRow`が警告表示（赤色化・回数表示）を行う。詳細は4.12節参照（SPEC.md 3.8/3.8.1参照）
+7. `GainProcessor.autoReduceGainDb(currentGainDb, clipped, stepDb = AUTO_REDUCTION_STEP_DB)`（純粋関数、ユニットテスト対象）が、`clipped=true`の場合のみ`currentGainDb`から`stepDb`（デフォルト3dB）を引いた値を`MIN_GAIN_DB`でクランプして返す。`StereoAudioRecorder.readLoop()`は`autoGainReductionEnabled`（`@Volatile`、`setAutoGainReductionEnabled()`で設定）が有効かつ`applyGainShort/Float`の`ChannelClipResult.anyClipped`が`true`の場合にこの関数を呼び、戻り値が変化した場合のみ内部の`gainDb`を更新して`RecorderListener.onGainAutoReduced(newGainDb)`を通知する。連続する複数バッファでの過剰な追従を避けるため、直近の自動低減から`AUTO_REDUCTION_COOLDOWN_MS`（500ms）以内は再度の自動低減をスキップする（SPEC.md 3.8参照）
+8. `RecordingService`（`RecorderListener`実装）は`onGainAutoReduced(newGainDb)`受信時に`SettingsRepository.updateGainDb(newGainDb)`を呼びDataStoreへ永続化する。これは4.の`settingsFlow`購読ループを経由して`SettingsScreen`のスライダー表示にも反映される（スライダー操作時と同じ経路をそのまま利用するため、UIとレコーダー間の状態は自動低減時も単一の真実源＝DataStoreに収束する）。自動低減の有効/無効自体も`AppSettings.autoGainReductionEnabled`として同じ`settingsFlow`購読ループで`StereoAudioRecorder.setAutoGainReductionEnabled()`に伝搬される。自動低減が実際に作動したことをユーザーに示す表示は4.12節参照
 
 ### 4.10 録音の削除保護（ロック）（SPEC.md 3.10）
 
@@ -161,6 +161,14 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 7. 「録音中はリネーム不可」（SPEC.md 3.11）は、録音中の当該録音は停止・保存（`finalizeRecording`）まで`RecordingRepository`へ登録されず一覧に現れないため、構造的に満たされる（一覧からしか編集導線が無い）
 8. 保持先の制約（SPEC.md 3.11）: `customLabel`／`note`はロック状態（4.10）と同じくアプリ内インデックスのみ。SAFリネームは実ファイルに反映されるため、別端末・3.9再インポート後も保持される
 
+### 4.12 クリッピングの視覚化（SPEC.md 3.8.1、issue #32）
+
+1. `audio/ClippingTracker`（Android非依存の純粋クラス、ユニットテスト対象）がクリッピングの発生時刻と累積回数を保持する。`onClip(nowMs)`で記録、`isActive(nowMs)`は直近`holdMs`（デフォルト1000ms）以内の発生有無を返す（レベルメーターの赤色化に使用）、`count`は累積発生回数（回数表示に使用）、`reset()`で両方をクリアする
+2. `StereoAudioRecorder`はL/R用に`ClippingTracker`を1つずつ保持し、`start()`（新規録音開始）のたびに`reset()`する（一時停止・再開をまたいでは`reset()`しないため、同一録音内では積算を継続する。SPEC.md 3.8.1参照）
+3. `readLoop()`は`applyGainShort/Float`が返す`ChannelClipResult`の`leftClipped`/`rightClipped`に応じて対応する`ClippingTracker.onClip(now)`を呼び、`onLevel()`エミット時（約100ms間隔）に両トラッカーの`isActive(now)`/`count`を`AudioLevel`へ格納する。赤色化の継続判定は真の壁時計時間ベースで行うため、クリップが発生しなくなれば次の`onLevel`エミットまでに自然に`false`へ戻る
+4. `LevelMeterRow`は`leftClipped`/`rightClipped`をそのままバーの色（`MaterialTheme.colorScheme.error`）に反映し、`leftClipCount`/`rightClipCount`をL/Rラベル横に数値表示する。Composable自体は保持・タイマー管理を行わず、渡された状態をそのまま描画するだけの薄い層とする
+5. クリッピング時自動ゲイン低減（4.9節）が実際に作動したことは、`RecordingUiState.autoGainReductionDb: Float?`（`RecordingService.onGainAutoReduced()`で設定）で表現する。`SettingsViewModel.autoGainReductionNotice`（`RecordingController.uiState`由来）を`SettingsScreen`のゲインスライダー直下でラベル表示する。次に自動低減が発生すると値が更新され、ユーザーが`SettingsViewModel.setGainDb()`でスライダーを手動操作すると`RecordingController.clearAutoGainReductionNotice()` → `RecordingService.clearAutoGainReductionNotice()`経由で`null`に戻り、ラベルが消える（時間経過による自動消去は行わない）
+
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
 | 項目 | 採用した設計 | 理由 |
@@ -172,7 +180,7 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 | 24bit WAV | `AudioRecord`の`ENCODING_PCM_FLOAT`で取得しアプリ側で24bit整数へ変換。非対応機種は16bit/モノラルへ自動フォールバック | Android標準APIには24bit整数の直接指定がないため。 |
 | 録音削除時の部分失敗 | 音声本体・サイドカーの一部でも削除に失敗したらメタデータは削除せず全体を失敗扱いにする（部分成功を許容しない） | メタデータだけ消えて実ファイルがSAF上に孤立して残る状態（"孤児ファイル"）を避け、ユーザーが一覧から再試行できるようにするため。 |
 | ゲイン設定の反映タイミング | 音質プリセット（4.2、録音開始時に固定）とは異なり、録音中でも設定変更を即座に反映する | `AudioRecord`の再初期化を伴わないソフトウェア的な係数適用のため実装コストが低く、録音しながら感度を微調整したいICレコーダーとしての利用シーンを優先した。 |
-| クリッピング検知の粒度 | バッファ単位（`onLevel`コールバック、約100ms間隔）での簡易フラグのみとし、クリップ回数やピーク値の詳細な統計・ログは保持しない | MVPではユーザーへの即時警告（レベルを下げる判断材料）で十分であり、詳細な統計はユースケースに対して過剰と判断した。 |
+| クリッピング検知の粒度 | L/Rチャンネル別に、1秒間の赤色化保持（`ClippingTracker.isActive`）と録音単位の累積回数（`ClippingTracker.count`）のみを保持し、ピーク値やサンプル単位の詳細な統計・ログまでは保持しない（issue #32で回数表示を追加、4.12節） | 当初（issue #26）はバッファ単位の簡易フラグのみで十分と判断したが、ユーザーからクリッピングの発生頻度を把握したいという要望（issue #32）を受け、実装・検証コストの低い「回数カウント＋一定時間の赤色化保持」までは拡張し、サンプル単位のピーク値等の詳細統計は引き続きユースケースに対して過剰と判断した。 |
 | 入力ソース優先順位の切替トリガー | 独立した「生音優先/動画マイク優先」トグルを新設せず、既存の`AppSettings.certificateEnabled`（電子証明書付与ON/OFF）をそのままソース選択のトリガーに流用する | 電子証明書は証拠性を重視するユーザーが有効化する設定であり、「証拠性のためAGC非適用の生音が欲しい」というニーズと一致する。新規トグルによるUIの複雑化・設定間の不整合（証明書はONだがCAMCORDER優先、等）を避けた。 |
 | クリッピング時の自動ゲイン低減の追従方式 | クリップ検出のたびに固定ステップ(3dB)で下げるシンプルな比例なしの制御とし、500msのクールダウンのみで過剰追従を防ぐ。ゲインを自動で上げ直す機構は持たない | 本格的なAGC（ピーク検出の平滑化、リリースタイムを持つ復帰制御等）は実装・検証コストが高く、MVPでは「音割れの致命的な悪化を防ぐ」という目的に対して過剰と判断した。上げ直しを自動化しないのは、無音区間明けの急な大声等で意図せずゲインが上がり再度クリップする振動を避けるため。ユーザーが手動で上げ直す操作は引き続き可能（SPEC.md 3.8参照）。 |
 
