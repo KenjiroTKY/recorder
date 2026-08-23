@@ -65,6 +65,19 @@ class RecordingRepository(private val context: Context) {
         }
     }
 
+    /**
+     * 録音の論理ラベル(customLabel)・メモ(note)を更新する(SPEC.md 3.11)。
+     * アプリ内インデックスの値のみを書き換え、実ファイル名・実ファイル属性・SAF権限は変更しない。
+     */
+    @Synchronized
+    fun setAnnotation(id: String, customLabel: String?, note: String?) {
+        val updated = RecordingAnnotation.applyAnnotation(_recordings.value, id, customLabel, note)
+        if (updated != _recordings.value) {
+            _recordings.value = updated
+            persist()
+        }
+    }
+
     @Synchronized
     fun removeRecording(id: String) {
         _recordings.value = _recordings.value.filterNot { it.id == id }

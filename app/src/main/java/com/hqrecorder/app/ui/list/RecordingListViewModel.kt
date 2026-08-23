@@ -9,8 +9,10 @@ import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.certificate.CertificateVerifier
 import com.hqrecorder.app.certificate.VerificationResult
 import com.hqrecorder.app.certificate.custody.CustodyAction
+import com.hqrecorder.app.storage.RecordingAnnotation
 import com.hqrecorder.app.storage.RecordingLock
 import com.hqrecorder.app.storage.RecordingMetadata
+import com.hqrecorder.app.storage.RenameResult
 import com.hqrecorder.app.storage.SafStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -202,6 +204,67 @@ class RecordingListViewModel(application: Application) : AndroidViewModel(applic
      */
     fun setLocked(recording: RecordingMetadata, locked: Boolean) {
         repo.setLocked(recording.id, locked)
+    }
+
+    private val _annotationMessage = MutableStateFlow<String?>(null)
+    val annotationMessage: StateFlow<String?> = _annotationMessage.asStateFlow()
+
+    /**
+     * 録音の名前付け・メモ編集を保存する(SPEC.md 3.11)。
+     * [useFileRename] が true かつ証明書が付いていない録音では実ファイル名を変更(SAFリネーム)し、
+     * 非対応/命名規則不一致の場合は論理ラベル(customLabel)へフォールバックする。
+     * それ以外(証明書付き録音、または論理ラベル選択時)は customLabel／note のみを更新する。
+     */
+    fun saveAnnotation(recording: RecordingMetadata, name: String, note: String, useFileRename: Boolean) {
+        viewModelScope.launch {
+            val current = repo.findById(recording.id) ?: recording
+            val normalizedLabel = RecordingAnnotation.normalizeText(name)
+            val normalizedNote = RecordingAnnotation.normalizeText(note)
+
+            if (useFileRename && RecordingAnnotation.canRename(current)) {
+                val result = withContext(Dispatchers.IO) {
+                    SafStorageManager.renameRecordingFiles(app, current, name)
+                }
+                when (result) {
+                    is RenameResult.Success -> {
+                        if (_playbackState.value.playingId == current.id) stopPlayback()
+                        // ファイル名に名前が反映されたため論理ラベルはクリアし、主表示を新ファイル名へ更新する。
+                        repo.updateRecording(
+                            current.copy(
+                                displayName = result.newBaseName,
+                                fileUri = result.newFileUri,
+                                customLabel = null,
+                                note = normalizedNote
+                            )
+                        )
+                    }
+                    RenameResult.NoChange ->
+                        repo.setAnnotation(current.id, current.customLabel, normalizedNote)
+                    RenameResult.Unsupported, RenameResult.InvalidName -> {
+                        repo.setAnnotation(current.id, normalizedLabel, normalizedNote)
+                        _annotationMessage.value =
+                            "この保存先ではファイル名を変更できないため、アプリ内の表示名として保存しました。"
+                    }
+                    RenameResult.Collision -> {
+                        repo.setAnnotation(current.id, current.customLabel, normalizedNote)
+                        _annotationMessage.value =
+                            "同じ名前のファイルが既に存在するため、ファイル名を変更できませんでした。別の名前を指定してください。"
+                    }
+                    RenameResult.Failed -> {
+                        repo.setAnnotation(current.id, current.customLabel, normalizedNote)
+                        _annotationMessage.value =
+                            "ファイル名の変更に失敗しました。保存先フォルダと同期して状態を確認してください。"
+                        syncWithFolders()
+                    }
+                }
+            } else {
+                repo.setAnnotation(current.id, normalizedLabel, normalizedNote)
+            }
+        }
+    }
+
+    fun clearAnnotationMessage() {
+        _annotationMessage.value = null
     }
 
     /** 録音本体・関連サイドカーファイルの削除を実行する(SPEC.md 3.7 / DESIGN.md 4.8)。 */

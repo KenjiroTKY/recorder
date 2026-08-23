@@ -51,4 +51,59 @@ class RecordingFileNamingTest {
         val quality = RecordingFileNaming.parseQualityFromFileName("voice_memo_001")
         assertEquals(null, quality)
     }
+
+    /** SPEC.md 3.11: 命名規則の安定部分(タイムスタンプ＋品質タグ)の抽出。 */
+    @Test
+    fun stablePrefix_extractsTimestampAndQualityTag() {
+        assertEquals("20260729_143210_WAV48-24", RecordingFileNaming.stablePrefix("20260729_143210_WAV48-24"))
+        assertEquals("20260729_143210_WAV48-24", RecordingFileNaming.stablePrefix("20260729_143210_WAV48-24_会議メモ"))
+        assertEquals("20260729_143210_AAC256", RecordingFileNaming.stablePrefix("20260729_143210_AAC256_面談"))
+        assertEquals(null, RecordingFileNaming.stablePrefix("voice_memo_001"))
+    }
+
+    /** SPEC.md 3.11: ファイル名として不正な文字のサニタイズ。 */
+    @Test
+    fun sanitizeLabelForFileName_removesInvalidCharsAndCollapsesWhitespace() {
+        assertEquals("会議_メモ", RecordingFileNaming.sanitizeLabelForFileName("  会議  メモ  "))
+        assertEquals("abc", RecordingFileNaming.sanitizeLabelForFileName("a/b\\c"))
+        assertEquals("name", RecordingFileNaming.sanitizeLabelForFileName("na*me?"))
+        assertEquals("", RecordingFileNaming.sanitizeLabelForFileName("///"))
+    }
+
+    /** SPEC.md 3.11: リネーム後ベース名は安定部分を維持しユーザー名を付加する。既存のユーザー名は置き換える。 */
+    @Test
+    fun renamedBaseName_keepsStablePrefixAndAppendsSanitizedLabel() {
+        assertEquals(
+            "20260729_143210_WAV48-24_会議メモ",
+            RecordingFileNaming.renamedBaseName("20260729_143210_WAV48-24", "会議メモ")
+        )
+        // 既存のユーザー名は保持せず、安定部分から付け直す。
+        assertEquals(
+            "20260729_143210_WAV48-24_面談",
+            RecordingFileNaming.renamedBaseName("20260729_143210_WAV48-24_会議メモ", "面談")
+        )
+    }
+
+    /** SPEC.md 3.11: ユーザー名が空になる場合は自動生成名(安定部分のみ)へ戻す。 */
+    @Test
+    fun renamedBaseName_emptyLabelRevertsToStablePrefix() {
+        assertEquals(
+            "20260729_143210_WAV48-24",
+            RecordingFileNaming.renamedBaseName("20260729_143210_WAV48-24_会議メモ", "   ")
+        )
+    }
+
+    /** SPEC.md 3.11: 命名規則に一致しないベース名はリネーム不可(null)。 */
+    @Test
+    fun renamedBaseName_returnsNullWhenNamingConventionAbsent() {
+        assertEquals(null, RecordingFileNaming.renamedBaseName("voice_memo_001", "会議"))
+    }
+
+    /** SPEC.md 3.11: 編集UI初期値用のユーザー付加名の抽出。 */
+    @Test
+    fun userLabelFromBaseName_extractsAppendedLabel() {
+        assertEquals("会議メモ", RecordingFileNaming.userLabelFromBaseName("20260729_143210_WAV48-24_会議メモ"))
+        assertEquals("", RecordingFileNaming.userLabelFromBaseName("20260729_143210_WAV48-24"))
+        assertEquals("", RecordingFileNaming.userLabelFromBaseName("voice_memo_001"))
+    }
 }

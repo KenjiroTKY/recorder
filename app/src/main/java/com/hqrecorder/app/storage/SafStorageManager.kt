@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import com.hqrecorder.app.audio.RecordingFileNaming
 import java.io.File
 
 /**
@@ -109,4 +110,74 @@ object SafStorageManager {
         }
         return allSucceeded
     }
+
+    /**
+     * 録音のファイル名変更(SAFリネーム、SPEC.md 3.11)。命名規則(タイムスタンプ＋品質タグ＋拡張子)は維持し、
+     * ユーザー指定名を付加する。分割パート(`_partN`)は同一ベース名へ一括改名して連番を保つ。
+     * 同名衝突は拒否し、プロバイダ非対応/失敗時はファイル名を変えずに呼び出し側が論理ラベルへフォールバックする。
+     * ブロッキングI/Oを伴うため、呼び出し側はIOディスパッチャ上で実行すること。
+     * 呼び出し側は事前に [RecordingAnnotation.canRename] で証明書付き録音を除外すること。
+     */
+    fun renameRecordingFiles(context: Context, recording: RecordingMetadata, userLabel: String): RenameResult {
+        val folder = runCatching { DocumentFile.fromTreeUri(context, Uri.parse(recording.folderUri)) }.getOrNull()
+            ?: return RenameResult.Unsupported
+
+        val files = runCatching { folder.listFiles() }.getOrDefault(emptyArray()).filterNotNull()
+        val part1 = files.firstOrNull { it.uri.toString() == recording.fileUri }
+            ?: return RenameResult.Failed
+        val currentName = part1.name ?: return RenameResult.Failed
+        val ext = currentName.substringAfterLast('.', "")
+        if (ext.isEmpty()) return RenameResult.Unsupported
+
+        val oldBase = recording.displayName
+        val newBase = RecordingFileNaming.renamedBaseName(oldBase, userLabel)
+            ?: return RenameResult.InvalidName
+        if (newBase == oldBase) return RenameResult.NoChange
+
+        // 対象パート(ベース名一致の `oldBase.ext` と `oldBase_partN.ext`)を収集する。
+        val partRegex = Regex("^" + Regex.escape(oldBase) + "(_part\\d+)?\\." + Regex.escape(ext) + "$")
+        val sources = files.filter { it.isFile && it.name?.let { n -> partRegex.matches(n) } == true }
+        if (sources.isEmpty()) return RenameResult.Failed
+        val sourceNames = sources.mapNotNull { it.name }.toSet()
+
+        // 改名後の名前を決め、既存ファイルとの同名衝突(改名対象自身を除く)を拒否する。
+        val plan = sources.map { doc ->
+            val name = doc.name!!
+            val suffix = name.removePrefix(oldBase).removeSuffix(".$ext") // "" または "_partN"
+            doc to "$newBase$suffix.$ext"
+        }
+        val existingNames = files.mapNotNull { it.name }.toSet()
+        if (plan.any { (_, target) -> target !in sourceNames && target in existingNames }) {
+            return RenameResult.Collision
+        }
+
+        // part1(サフィックス無し)を先に改名し、新URIを取得する。以降のパートが失敗した場合は
+        // 一部のみ改名された不整合状態となり得るため Failed を返す(呼び出し側は再同期で回復可能)。
+        val ordered = plan.sortedBy { (_, target) -> if (target == "$newBase.$ext") 0 else 1 }
+        var newPart1Uri: String? = null
+        var anyRenamed = false
+        for ((doc, target) in ordered) {
+            val ok = runCatching { doc.renameTo(target) }.getOrDefault(false)
+            if (!ok) return if (anyRenamed) RenameResult.Failed else RenameResult.Unsupported
+            anyRenamed = true
+            if (target == "$newBase.$ext") newPart1Uri = doc.uri.toString()
+        }
+        return RenameResult.Success(newBase, newPart1Uri ?: recording.fileUri)
+    }
+}
+
+/** SAFリネーム(SPEC.md 3.11)の結果。 */
+sealed class RenameResult {
+    /** 改名成功。[newBaseName] は拡張子・`_partN`を除いた新ベース名、[newFileUri] は改名後のpart1のURI。 */
+    data class Success(val newBaseName: String, val newFileUri: String) : RenameResult()
+    /** 改名不要(結果の名前が現在と同一)。 */
+    object NoChange : RenameResult()
+    /** 命名規則の安定部分を抽出できず改名不可(論理ラベルのみ)。 */
+    object InvalidName : RenameResult()
+    /** 同名ファイルが既に存在するため拒否。 */
+    object Collision : RenameResult()
+    /** プロバイダが `renameTo()` に非対応(論理ラベルへフォールバック)。 */
+    object Unsupported : RenameResult()
+    /** 改名途中で失敗(一部改名済みの可能性、要再同期)。 */
+    object Failed : RenameResult()
 }

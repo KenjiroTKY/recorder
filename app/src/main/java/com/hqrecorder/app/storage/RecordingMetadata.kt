@@ -31,5 +31,16 @@ data class RecordingMetadata(
      * 3.6 の読み取り専用化(readOnlyStatus / 実ファイル属性)とは独立した論理フラグで、
      * 付与・解除で実ファイル属性やSAF権限は変更しない。新規録音・インポート録音はデフォルト未ロック。
      */
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    /**
+     * 論理ラベル(カスタム表示名)。一覧で自動生成名の下にサブラベルとして併記する(SPEC.md 3.11)。
+     * アプリ内インデックスにのみ保持し、実ファイル名・SAF権限は変更しない。全録音で利用可能で、
+     * 電子証明書付き録音における唯一の名前付け手段となる。未設定は null。
+     */
+    val customLabel: String? = null,
+    /**
+     * メモ(アノテーション)。名前とは別の自由記述。実ファイルには書き込まず、
+     * アプリ内インデックスにのみ保持する(SPEC.md 3.11)。未設定は null。
+     */
+    val note: String? = null
 )
