@@ -118,8 +118,46 @@ class RecordingService : Service(), RecorderListener {
         return START_NOT_STICKY
     }
 
+    /**
+     * 録音せずレベルメーターとゲイン調整だけを行うモニタリングを開始する（SPEC.md 3.12、issue #31）。
+     * Foreground Service化・WakeLock取得は行わず、ホーム画面表示中のみの軽量な動作とする。
+     */
+    fun startMonitoring(quality: AudioQuality, preferUnprocessed: Boolean) {
+        if (_uiState.value.state != RecordingState.IDLE) return
+
+        requestAudioFocus()
+
+        val newRecorder = StereoAudioRecorder(listener = this)
+        recorder = newRecorder
+        audioFocusPolicyCollectorJob = serviceScope.launch {
+            val app = application as HqRecorderApp
+            app.container.settingsRepository.settingsFlow.collect {
+                audioFocusPolicy = it.audioFocusPolicy
+                newRecorder.setGainDb(it.gainDb)
+                newRecorder.setAutoGainReductionEnabled(it.autoGainReductionEnabled)
+            }
+        }
+        newRecorder.start(quality, workDir = null, preferUnprocessed = preferUnprocessed)
+
+        _uiState.value = RecordingUiState(state = RecordingState.MONITORING, isStereo = newRecorder.isStereo)
+    }
+
+    /** モニタリングを録音開始せずに終了する（SPEC.md 3.12）。ファイルは生成されないため確認不要。 */
+    fun stopMonitoring() {
+        if (_uiState.value.state != RecordingState.MONITORING) return
+        recorder?.stop()
+        recorder = null
+        abandonAudioFocus()
+        audioFocusPolicyCollectorJob?.cancel()
+        _uiState.value = RecordingUiState(state = RecordingState.IDLE)
+    }
+
     fun startRecording(quality: AudioQuality, folderUri: Uri, preferUnprocessed: Boolean) {
-        if (_uiState.value.state == RecordingState.RECORDING) return
+        if (_uiState.value.state == RecordingState.MONITORING) {
+            beginRecordingFromMonitoring(folderUri)
+            return
+        }
+        if (_uiState.value.state != RecordingState.IDLE) return
 
         currentQuality = quality
         currentFolderUri = folderUri
@@ -157,6 +195,44 @@ class RecordingService : Service(), RecorderListener {
             state = RecordingState.RECORDING,
             isStereo = recorder?.isStereo ?: true,
             currentFileName = "$currentBaseName.${quality.fileExtension}"
+        )
+        startTicker()
+    }
+
+    /**
+     * モニタリング中のAudioRecordセッションをそのまま実録音へシームレスに切り替える（SPEC.md 3.12、issue #31）。
+     * AudioRecordや読み取りスレッドの再起動は行わず、ゲイン値・クリッピング累積カウントも引き継ぐ。
+     */
+    private fun beginRecordingFromMonitoring(folderUri: Uri) {
+        val activeRecorder = recorder ?: return
+        val activeQuality = activeRecorder.activeQuality
+
+        currentQuality = activeQuality
+        currentFolderUri = folderUri
+        currentRecordingId = UUID.randomUUID().toString()
+        currentBaseName = RecordingFileNaming.baseName(Date(), activeQuality)
+        partResults.clear()
+        accumulatedPauseMs = 0L
+        pausedByFocusLoss = false
+
+        startForeground(NOTIFICATION_ID, notificationHelper.buildNotification(RecordingState.RECORDING, 0L))
+        acquireWakeLock()
+
+        activeRecorder.beginRecordingFromMonitoring(workDir = cacheWorkDir(), baseFileName = currentBaseName)
+        startElapsedRealtime = SystemClock.elapsedRealtime()
+        startCertificateJob = serviceScope.async(Dispatchers.IO) {
+            issueStartCertificate(folderUri, currentBaseName)
+        }
+
+        clockReliabilityJob = serviceScope.async(Dispatchers.IO) {
+            (application as HqRecorderApp).container.clockReliabilityChecker.check()
+        }
+
+        _uiState.value = _uiState.value.copy(
+            state = RecordingState.RECORDING,
+            elapsedMs = 0L,
+            currentFileName = "$currentBaseName.${activeQuality.fileExtension}",
+            errorMessage = null
         )
         startTicker()
     }
