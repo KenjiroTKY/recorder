@@ -117,6 +117,26 @@
 | 2.9.9 | ロック状態が`recordings_index.json`に永続化され、アプリ再起動後も保持されること | Instrumented |
 | 2.9.10 | ロック／アンロック操作がChain of Custodyログに記録されないこと（3.6と目的が異なるため） | ユニット（`CustodyLogChain`）/手動 |
 
+### 2.10 録音の名前付け・メモ（アノテーション）（SPEC 3.11）
+
+| # | テスト内容 | レベル |
+|---|---|---|
+| 2.10.1 | 新規録音・3.9インポート録音の`customLabel`／`note`がデフォルト`null`であること | ユニット（`RecordingAnnotation`/`RecordingMetadata`） |
+| 2.10.2 | `RecordingAnnotation.hasCertificateArtifacts`が証明書（`certificateStatus` ISSUED/PENDING、`certificateFileUri`）や証拠性サイドカー（`startCertificateFileUri`/`signatureFileUri`/`publicKeyFileUri`）の有無を正しく判定すること | ユニット（`RecordingAnnotation`） |
+| 2.10.3 | `RecordingAnnotation.canRename`が証明書付き録音で`false`、それ以外で`true`を返すこと | ユニット（`RecordingAnnotation`） |
+| 2.10.4 | `RecordingAnnotation.normalizeText`が前後空白を除去し、空文字／空白のみを`null`に変換すること | ユニット（`RecordingAnnotation`） |
+| 2.10.5 | `RecordingAnnotation.applyAnnotation`が対象IDのみ`customLabel`／`note`を更新し、対象ID不在時・不変時に等価なリストを返すこと | ユニット（`RecordingAnnotation`） |
+| 2.10.6 | `RecordingFileNaming.stablePrefix`がタイムスタンプ＋品質タグ（WAV/AAC）を抽出し、命名規則不一致で`null`を返すこと | ユニット（`RecordingFileNaming`） |
+| 2.10.7 | `RecordingFileNaming.sanitizeLabelForFileName`が使用不可文字（`/ \ : * ? " < > |`・制御文字）を除去し、連続空白を`_`へ、前後の`_`／`.`を除去すること | ユニット（`RecordingFileNaming`） |
+| 2.10.8 | `RecordingFileNaming.renamedBaseName`が安定部分を維持してユーザー名を付加し、既存ユーザー名を置き換え、空入力で自動生成名へ復帰、命名規則不一致で`null`を返すこと | ユニット（`RecordingFileNaming`） |
+| 2.10.9 | SAFリネームでタイムスタンプ＋品質タグ＋拡張子が保持され、ユーザー指定名が付加されること（例: `20260729_143210_WAV48-24_会議メモ.wav`） | Instrumented/手動 |
+| 2.10.10 | 分割録音（`_partN`）のリネームで全パートが同一ベース名へ一括改名され連番が保たれること | Instrumented/手動 |
+| 2.10.11 | 保存先に同名ファイルが存在する場合、リネームが拒否され（`Collision`）その旨が通知されること | Instrumented/手動 |
+| 2.10.12 | SAFプロバイダが`renameTo()`非対応／命名規則不一致の場合、論理ラベル（`customLabel`）へフォールバックし通知されること | Instrumented/手動 |
+| 2.10.13 | 証明書付き録音では編集ダイアログにファイル名変更トグルが表示されず、`customLabel`／`note`のみ保存されること（ファイル名・サイドカー関連付けが不変であること） | 手動 |
+| 2.10.14 | 一覧で自動生成名（`displayName`）の下に`customLabel`／`note`がサブラベルとして併記されること | 手動 |
+| 2.10.15 | `customLabel`／`note`が`recordings_index.json`へ永続化され再起動後も保持されること／SAFリネームは実ファイルに反映され別端末・3.9再インポートでも保持されること | Instrumented/手動 |
+
 ## 3. 非機能要件テスト（SPEC 4対応）
 
 | # | テスト内容 | レベル |

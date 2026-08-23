@@ -1,9 +1,12 @@
 package com.hqrecorder.app.ui.list
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
@@ -23,8 +27,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -38,9 +44,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.hqrecorder.app.audio.RecordingFileNaming
 import com.hqrecorder.app.certificate.VerificationResult
 import com.hqrecorder.app.storage.CertificateStatus
 import com.hqrecorder.app.storage.ReadOnlyStatus
+import com.hqrecorder.app.storage.RecordingAnnotation
 import com.hqrecorder.app.storage.RecordingMetadata
 import com.hqrecorder.app.time.ClockReliability
 
@@ -54,9 +62,11 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
     val deleteError by viewModel.deleteError.collectAsState()
     val missingIds by viewModel.missingIds.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
+    val annotationMessage by viewModel.annotationMessage.collectAsState()
     var pendingDelete by remember { mutableStateOf<RecordingMetadata?>(null) }
     var pendingUnlock by remember { mutableStateOf<RecordingMetadata?>(null) }
     var lockedDeleteBlocked by remember { mutableStateOf<RecordingMetadata?>(null) }
+    var editing by remember { mutableStateOf<RecordingMetadata?>(null) }
 
     Scaffold(
         topBar = {
@@ -100,6 +110,7 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
                         }
                     },
                     onSeek = { viewModel.seekTo(it) },
+                    onEditAnnotation = { editing = recording },
                     onToggleLock = {
                         // ロック付与は即時・確認なし。アンロックは確認ダイアログを挟む(SPEC.md 3.10)。
                         if (recording.locked) {
@@ -205,6 +216,103 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
             text = { Text("「${recording.displayName}」はロック中のため削除できません。先にカギアイコンからロックを解除してください。") }
         )
     }
+
+    editing?.let { recording ->
+        AnnotationEditDialog(
+            recording = recording,
+            onDismiss = { editing = null },
+            onSave = { name, note, useFileRename ->
+                viewModel.saveAnnotation(recording, name, note, useFileRename)
+                editing = null
+            }
+        )
+    }
+
+    annotationMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { viewModel.clearAnnotationMessage() },
+            confirmButton = {
+                TextButton(onClick = { viewModel.clearAnnotationMessage() }) { Text("閉じる") }
+            },
+            title = { Text("名前の変更") },
+            text = { Text(message) }
+        )
+    }
+}
+
+/**
+ * 名前付け(ファイル名変更／論理ラベル)・メモ編集のダイアログ(SPEC.md 3.11)。
+ * 証明書付き録音ではファイル名変更を禁止し、論理ラベル・メモのみ許可する。
+ */
+@Composable
+private fun AnnotationEditDialog(
+    recording: RecordingMetadata,
+    onDismiss: () -> Unit,
+    onSave: (name: String, note: String, useFileRename: Boolean) -> Unit
+) {
+    val canRename = RecordingAnnotation.canRename(recording)
+    // 初期の名前は、論理ラベルがあればそれを、無ければファイル名のユーザー付加部分を表示する。
+    val initialName = recording.customLabel
+        ?: RecordingFileNaming.userLabelFromBaseName(recording.displayName)
+    var name by remember(recording.id) { mutableStateOf(initialName) }
+    var note by remember(recording.id) { mutableStateOf(recording.note ?: "") }
+    // 証明書付きは常に論理ラベル。それ以外は既定でファイル名変更(実ファイルに反映され持ち回れるため)。
+    var useFileRename by remember(recording.id) { mutableStateOf(canRename) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = { onSave(name, note, useFileRename) }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("キャンセル") }
+        },
+        title = { Text("名前とメモ") },
+        text = {
+            Column {
+                Text("ファイル名: ${recording.displayName}", style = MaterialTheme.typography.labelSmall)
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("名前") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("メモ") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                if (canRename) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = useFileRename, onCheckedChange = { useFileRename = it })
+                        Text(
+                            "  実ファイル名を変更する（別端末・再インポートでも保持されます）",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.clickable { useFileRename = !useFileRename }
+                        )
+                    }
+                    if (!useFileRename) {
+                        Text(
+                            "アプリ内の表示名として保存します（再インストール・別端末では引き継がれません）。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    Text(
+                        "証明書付きの録音はファイル名を変更できません。アプリ内の表示名・メモとして保存します。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -217,6 +325,7 @@ private fun RecordingRow(
     onVerify: () -> Unit,
     onPlayPauseToggle: () -> Unit,
     onSeek: (Long) -> Unit,
+    onEditAnnotation: () -> Unit,
     onToggleLock: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -232,6 +341,21 @@ private fun RecordingRow(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(recording.displayName, style = MaterialTheme.typography.bodyLarge)
+                // 自動生成名の下にカスタム名／メモをサブラベルとして併記する(SPEC.md 3.11)。
+                recording.customLabel?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                recording.note?.let {
+                    Text(
+                        "メモ: $it",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 val formatLabel = if (recording.formatType == "UNKNOWN") {
                     "形式不明"
                 } else {
@@ -273,6 +397,9 @@ private fun RecordingRow(
                 CertificateStatus.ISSUED -> TextButton(onClick = onVerify) { Text("検証") }
                 CertificateStatus.FAILED, CertificateStatus.PENDING -> TextButton(onClick = onRetryCertificate) { Text("再試行") }
                 CertificateStatus.NONE -> Unit
+            }
+            IconButton(onClick = onEditAnnotation, enabled = !isDeleting) {
+                Icon(Icons.Filled.Edit, contentDescription = "名前・メモを編集")
             }
             IconButton(onClick = onToggleLock, enabled = !isDeleting) {
                 Icon(

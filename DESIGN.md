@@ -63,9 +63,13 @@ data class RecordingMetadata(
   certificateFileUri: String? = null,
   certificateIssuedAtEpochMs: Long? = null,
   certificateTsaUrl: String? = null,
-  locked: Boolean = false               // 削除保護(ロック)フラグ。SPEC.md 3.10 / 4.10節
+  locked: Boolean = false,              // 削除保護(ロック)フラグ。SPEC.md 3.10 / 4.10節
+  customLabel: String? = null,          // 論理ラベル(カスタム表示名)。SPEC.md 3.11 / 4.11節
+  note: String? = null                  // メモ(アノテーション)。SPEC.md 3.11 / 4.11節
 )
 ```
+
+`customLabel`／`note` は名前付け・メモ（SPEC.md 3.11）の論理値。アプリ内インデックスにのみ保持し、実ファイル名・実ファイル属性・SAF権限は変更しない（`locked` と同じく再インストール／別端末／3.9再インポートでは引き継がれない）。ファイル名変更（SAFリネーム）は実ファイルに反映され、これらの状況でも保持される。
 `locked` は削除保護(ロック)の論理フラグ（SPEC.md 3.10）。`readOnlyStatus`（実ファイル属性の読み取り専用化、9.6）とは独立した別概念で、ロックの付与・解除では実ファイル属性やSAF権限は変更しない。デフォルト `false`、新規録音・フォルダ走査でのインポート録音（3.9）はいずれも未ロック。
 
 ### AppSettings（settings/AppSettings.kt）
@@ -141,6 +145,21 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 6. ロック中の削除は、削除確認ダイアログの前段でブロックする。`onDelete`はロック中なら削除ダイアログを開かず「ロック中のため削除できません」旨の案内ダイアログを表示しアンロックへ誘導する。加えて`RecordingListViewModel.deleteRecording()`でも`RecordingLock.canDelete()`で二重にガードし、UIを迂回しても削除されないようにする
 7. 本機能は誤削除防止が目的であり、3.6のChain of Custody（非改ざん・真正性証明）とは目的が異なるため、ロック／アンロック操作は`CustodyLogManager`へ記録しない（`deleteRecording`成功時の`DELETED`記録は4.8のまま維持）
 8. 保持先の制約（SPEC.md 3.10）: ロック状態はアプリ内インデックスにのみ存在するため、アプリ再インストール／データ消去や、クラウド同期フォルダを共有する別端末では引き継がれない。3.9のフォルダ走査でインポートされた録音も未ロック扱い（`RecordingFolderScanner`は`locked`を指定せずデフォルト`false`のまま生成）
+
+### 4.11 録音の名前付け・メモ（アノテーション）（SPEC.md 3.11）
+
+名前付けは「ファイル名変更（SAFリネーム）」と「論理ラベル（`customLabel`）」を併用し、メモは論理値（`note`）として持つ。
+
+1. `RecordingMetadata`に論理値`customLabel: String?`／`note: String?`（デフォルト`null`、3節）を追加。論理ラベル・メモはアプリ内インデックスの値のみで、実ファイル名・実ファイル属性・SAF権限は変更しない
+2. Android非依存の純粋ロジックを分離しユニットテスト対象とする:
+   - `storage/RecordingAnnotation`: `hasCertificateArtifacts(recording)`（証明書／証拠性サイドカーの有無をインデックス上のフィールドで判定）、`canRename(recording)`（証明書付きは`false`）、`normalizeText(input)`（前後空白除去・空文字→null）、`applyAnnotation(recordings, id, customLabel, note)`（対象IDのみ更新、対象なし／不変時は等価リスト＝`RecordingLock.apply`と同方針）
+   - `audio/RecordingFileNaming`にリネーム用の命名関数を追加: `stablePrefix`（タイムスタンプ＋品質タグの抽出）、`sanitizeLabelForFileName`（使用不可文字除去・空白→`_`）、`renamedBaseName`（安定部分を維持しユーザー名を付加、空なら自動生成名へ復帰、命名規則不一致は`null`）、`userLabelFromBaseName`（編集UI初期値用）
+3. SAFリネーム本体は`SafStorageManager.renameRecordingFiles(context, recording, userLabel)`。命名規則（タイムスタンプ＋品質タグ＋拡張子）を維持し、分割パート（`_partN`、3.4）を同一ベース名へ一括改名。結果は`RenameResult`（`Success`/`NoChange`/`InvalidName`/`Collision`/`Unsupported`/`Failed`）で返す。同名衝突（改名対象自身を除く既存ファイル）は`Collision`で拒否。part1を先に改名して新URIを取得する
+4. `RecordingRepository.setAnnotation(id, customLabel, note)`で論理値を更新（`RecordingAnnotation.applyAnnotation`経由、不変時は永続化を省略）。SAFリネーム成功時は`updateRecording`で`displayName`＝新ベース名・`fileUri`＝新URIへ更新し、`customLabel`はクリア（名前が実ファイル名に反映されたため）
+5. `RecordingListViewModel.saveAnnotation(recording, name, note, useFileRename)`: `useFileRename`かつ`canRename`ならSAFリネームを試み、`Unsupported`/`InvalidName`時は論理ラベルへフォールバック（`annotationMessage`で通知）、`Collision`はメモのみ保存しエラー通知、`Failed`はメモのみ保存し再同期を促す。証明書付き録音・論理ラベル選択時は`customLabel`／`note`のみ更新
+6. `RecordingListScreen`の`RecordingRow`に鉛筆アイコン（`Icons.Filled.Edit`）を常設。編集ダイアログ（`AnnotationEditDialog`）で名前・メモ・「実ファイル名を変更する」トグルを提供。証明書付き録音ではトグルを出さず論理ラベルのみに限定する旨を明示。一覧では自動生成名（`displayName`）の下に`customLabel`／`note`をサブラベルとして併記
+7. 「録音中はリネーム不可」（SPEC.md 3.11）は、録音中の当該録音は停止・保存（`finalizeRecording`）まで`RecordingRepository`へ登録されず一覧に現れないため、構造的に満たされる（一覧からしか編集導線が無い）
+8. 保持先の制約（SPEC.md 3.11）: `customLabel`／`note`はロック状態（4.10）と同じくアプリ内インデックスのみ。SAFリネームは実ファイルに反映されるため、別端末・3.9再インポート後も保持される
 
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
