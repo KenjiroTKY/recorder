@@ -94,6 +94,9 @@ class RecordingController(private val appContext: Context) {
     fun resume() { service?.resumeRecording() }
     fun stop() { service?.stopRecording() }
 
+    /** 「今鳴った」マーカーを記録する（SPEC.md 3.13、issue #41）。RECORDING中以外は何もしない。 */
+    fun addMarker() { service?.addMarker() }
+
     /** 手動でのゲイン操作時に、自動ゲイン低減の通知表示を消去する（SPEC.md 3.8.1、issue #32）。 */
     fun clearAutoGainReductionNotice() { service?.clearAutoGainReductionNotice() }
 }

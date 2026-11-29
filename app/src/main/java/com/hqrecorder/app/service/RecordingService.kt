@@ -8,8 +8,11 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.audio.AudioFileWriterResult
+import com.hqrecorder.app.audio.MarkerLabelFormat
 import com.hqrecorder.app.audio.AudioFocusAction
 import com.hqrecorder.app.audio.AudioFocusChangeType
 import com.hqrecorder.app.audio.AudioFocusDecision
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
@@ -61,7 +65,9 @@ data class RecordingUiState(
      * クリッピング時自動ゲイン低減が実際に作動した場合の直近の適用後ゲイン値（SPEC.md 3.8.1、issue #32）。
      * ユーザーが手動でゲインを操作するまで（[RecordingService.clearAutoGainReductionNotice]）保持し続ける。
      */
-    val autoGainReductionDb: Float? = null
+    val autoGainReductionDb: Float? = null,
+    /** その録音の「今鳴った」マーカー件数（全part通し、SPEC.md 3.13、issue #41）。 */
+    val markerCount: Int = 0
 )
 
 class RecordingService : Service(), RecorderListener {
@@ -114,6 +120,7 @@ class RecordingService : Service(), RecorderListener {
             ACTION_PAUSE -> pauseRecording()
             ACTION_RESUME -> resumeRecording()
             ACTION_STOP -> stopRecording()
+            ACTION_MARKER -> addMarker()
         }
         return START_NOT_STICKY
     }
@@ -245,7 +252,7 @@ class RecordingService : Service(), RecorderListener {
                     _uiState.value = _uiState.value.copy(elapsedMs = elapsed)
                     notificationHelper.notify(
                         NOTIFICATION_ID,
-                        notificationHelper.buildNotification(RecordingState.RECORDING, elapsed)
+                        notificationHelper.buildNotification(RecordingState.RECORDING, elapsed, _uiState.value.markerCount)
                     )
                 }
                 delay(500)
@@ -272,8 +279,36 @@ class RecordingService : Service(), RecorderListener {
         _uiState.value = _uiState.value.copy(state = RecordingState.PAUSED)
         notificationHelper.notify(
             NOTIFICATION_ID,
-            notificationHelper.buildNotification(RecordingState.PAUSED, _uiState.value.elapsedMs)
+            notificationHelper.buildNotification(RecordingState.PAUSED, _uiState.value.elapsedMs, _uiState.value.markerCount)
         )
+    }
+
+    /**
+     * 「今鳴った」マーカーを記録する（SPEC.md 3.13、issue #41）。RECORDING中のみ有効。
+     * part切り替え中はファイル処理の完了を待つため、メインスレッドを塞がないようIOスレッドで実行する。
+     */
+    fun addMarker() {
+        if (_uiState.value.state != RecordingState.RECORDING) return
+        val activeRecorder = recorder ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            val count = activeRecorder.addMarker() ?: return@launch
+            if (recorder !== activeRecorder) return@launch
+            _uiState.update { it.copy(markerCount = count) }
+            vibrateShort()
+            val state = _uiState.value
+            if (state.state == RecordingState.RECORDING || state.state == RecordingState.PAUSED) {
+                notificationHelper.notify(
+                    NOTIFICATION_ID,
+                    notificationHelper.buildNotification(state.state, state.elapsedMs, count)
+                )
+            }
+        }
+    }
+
+    private fun vibrateShort() {
+        val vibrator = getSystemService(Vibrator::class.java) ?: return
+        if (!vibrator.hasVibrator()) return
+        runCatching { vibrator.vibrate(VibrationEffect.createOneShot(MARKER_VIBRATION_MS, VibrationEffect.DEFAULT_AMPLITUDE)) }
     }
 
     private fun resumeRecordingInternal() {
@@ -366,6 +401,22 @@ class RecordingService : Service(), RecorderListener {
                     }
                 }
                 chainFile.delete()
+            }
+
+            // 「今鳴った」マーカー（SPEC.md 3.13）も各partと同じ保存先フォルダへコピーする。
+            part.markerSidecarPath?.let { markerSidecarPath ->
+                val markerFile = File(markerSidecarPath)
+                runCatching {
+                    if (markerFile.exists()) {
+                        val markerDestUri = SafStorageManager.createFileInFolder(
+                            this, folderUri, markerFile.name, MarkerLabelFormat.MIME_TYPE
+                        ) ?: throw IllegalStateException("マーカーファイルを作成できません")
+                        SafStorageManager.copyLocalFileIntoUri(this, markerFile, markerDestUri)
+                    }
+                }.onFailure {
+                    _uiState.value = _uiState.value.copy(errorMessage = "マーカーの保存に失敗しました: ${it.message}")
+                }
+                markerFile.delete()
             }
         }
 
@@ -511,5 +562,7 @@ class RecordingService : Service(), RecorderListener {
         const val ACTION_PAUSE = "com.hqrecorder.app.action.PAUSE"
         const val ACTION_RESUME = "com.hqrecorder.app.action.RESUME"
         const val ACTION_STOP = "com.hqrecorder.app.action.STOP"
+        const val ACTION_MARKER = "com.hqrecorder.app.action.MARKER"
+        private const val MARKER_VIBRATION_MS = 50L
     }
 }

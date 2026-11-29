@@ -106,4 +106,39 @@ class RecordingFileNamingTest {
         assertEquals("", RecordingFileNaming.userLabelFromBaseName("20260729_143210_WAV48-24"))
         assertEquals("", RecordingFileNaming.userLabelFromBaseName("voice_memo_001"))
     }
+
+    private val oldBase = "20260729_143210_WAV48-24"
+    private val newBase = "20260729_143210_WAV48-24_会議"
+
+    /** SPEC.md 3.11: 改名対象の各partの音声は `_partN` を維持して改名する。 */
+    @Test
+    fun renamedRelatedFileName_renamesAudioParts() {
+        assertEquals("$newBase.wav", RecordingFileNaming.renamedRelatedFileName("$oldBase.wav", oldBase, newBase, "wav"))
+        assertEquals(
+            "${newBase}_part2.wav",
+            RecordingFileNaming.renamedRelatedFileName("${oldBase}_part2.wav", oldBase, newBase, "wav")
+        )
+    }
+
+    /** SPEC.md 3.13 / TEST_SPEC.md 2.12.9: 各partのマーカーファイルも同じベース名へ改名する。 */
+    @Test
+    fun renamedRelatedFileName_renamesMarkerFilesPerPart() {
+        assertEquals(
+            "${newBase}_markers.txt",
+            RecordingFileNaming.renamedRelatedFileName("${oldBase}_markers.txt", oldBase, newBase, "wav")
+        )
+        assertEquals(
+            "${newBase}_part3_markers.txt",
+            RecordingFileNaming.renamedRelatedFileName("${oldBase}_part3_markers.txt", oldBase, newBase, "wav")
+        )
+    }
+
+    /** 別の録音・別拡張子・他のサイドカーは改名対象にしない。 */
+    @Test
+    fun renamedRelatedFileName_ignoresUnrelatedFiles() {
+        assertEquals(null, RecordingFileNaming.renamedRelatedFileName("${oldBase}_面談.wav", oldBase, newBase, "wav"))
+        assertEquals(null, RecordingFileNaming.renamedRelatedFileName("$oldBase.m4a", oldBase, newBase, "wav"))
+        assertEquals(null, RecordingFileNaming.renamedRelatedFileName("$oldBase.wav.chain.json", oldBase, newBase, "wav"))
+        assertEquals(null, RecordingFileNaming.renamedRelatedFileName("${oldBase}_面談_markers.txt", oldBase, newBase, "wav"))
+    }
 }

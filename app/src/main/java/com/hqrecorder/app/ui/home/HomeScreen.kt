@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -147,14 +148,28 @@ fun HomeScreen(
                     ) { Text("録音開始") }
                 }
 
-                RecordingState.RECORDING -> Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    OutlinedButton(onClick = { viewModel.pauseRecording() }) { Text("一時停止") }
-                    Button(onClick = { viewModel.stopRecording() }) { Text("停止") }
+                RecordingState.RECORDING -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    // 「今鳴った」マーカー（SPEC.md 3.13、issue #41）。RECORDING中のみ表示する。
+                    FilledTonalButton(
+                        onClick = { viewModel.addMarker() },
+                        modifier = Modifier.fillMaxWidth().height(64.dp)
+                    ) { Text("マーカー", style = MaterialTheme.typography.titleMedium) }
+                    Spacer(Modifier.height(8.dp))
+                    MarkerCountText(uiState.markerCount)
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        OutlinedButton(onClick = { viewModel.pauseRecording() }) { Text("一時停止") }
+                        Button(onClick = { viewModel.stopRecording() }) { Text("停止") }
+                    }
                 }
 
-                RecordingState.PAUSED -> Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    OutlinedButton(onClick = { viewModel.resumeRecording() }) { Text("再開") }
-                    Button(onClick = { viewModel.stopRecording() }) { Text("停止") }
+                RecordingState.PAUSED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    MarkerCountText(uiState.markerCount)
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        OutlinedButton(onClick = { viewModel.resumeRecording() }) { Text("再開") }
+                        Button(onClick = { viewModel.stopRecording() }) { Text("停止") }
+                    }
                 }
 
                 RecordingState.STOPPING -> Text("保存中...")
@@ -204,6 +219,11 @@ private fun GainSliderSection(
             )
         }
     }
+}
+
+@Composable
+private fun MarkerCountText(count: Int) {
+    Text("マーカー ${count}件", style = MaterialTheme.typography.bodyMedium)
 }
 
 private fun formatElapsed(ms: Long): String {
