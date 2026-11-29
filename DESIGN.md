@@ -82,8 +82,8 @@ DataStore Preferencesに保存: 選択中の音質、保存先フォルダURI、
 1. `HomeScreen` の「録音開始」→ `HomeViewModel.startRecording()` → `RecordingController.startRecording(quality, folderUri)`
 2. `ContextCompat.startForegroundService` でサービス起動、`bind()` 完了を `CompletableDeferred` で待ってから `RecordingService.startRecording()` を呼ぶ
 3. `RecordingService` は `startForeground()` で通知表示 → `PARTIAL_WAKE_LOCK` 取得 → `StereoAudioRecorder.start()`
-4. `StereoAudioRecorder` はアプリ内部キャッシュ (`cacheDir/recording_tmp/`) に一時ファイルとして書き込む（理由は5節）
-5. 停止時: `StereoAudioRecorder.stop()` → 一時ファイル確定 → `RecordingService.finalizeRecording()` が `SafStorageManager` 経由でユーザー指定フォルダへコピー → `RecordingRepository.addRecording()` でメタデータ登録 → 電子証明書が有効なら `CertificateManager.issueCertificate()` を非同期実行
+4. `StereoAudioRecorder` はアプリ内部領域の作業ディレクトリ (`filesDir/recording_work/<録音ID>/`) に一時ファイルとして書き込む（理由は5節。作業領域と保存の詳細は4.15節）
+5. 停止時: バックグラウンド（`Dispatchers.IO`）で `StereoAudioRecorder.stop()` → 一時ファイル確定 → `RecordingSaver` が `SafStorageManager` 経由でユーザー指定フォルダへコピー（進捗を通知・ホーム画面に表示）→ `RecordingRepository.addRecording()` でメタデータ登録 → `RecordingPostProcessor` が端末署名・電子証明書（有効時）を非同期実行 → Foreground Service終了（4.15節）
 
 ### 4.2 音質切替
 `SettingsScreen` でプリセット選択 → `SettingsRepository.updateQuality()` → DataStoreに保存 → 次回録音開始時に反映（録音中の動的切替は非対応、録音単位で固定という一般的なICレコーダーの挙動に合わせる）。
@@ -183,15 +183,34 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 1. **位置の算出**: `StereoAudioRecorder`は現在のpartへ書き込んだフレーム数（`partFramesWritten`、`openNewPart()`で0にリセット）を`readLoop()`内で加算する。`addMarker()`は`partFramesWritten / sampleRate`を秒として採用する。一時停止中は`readLoop()`が読み取り・書き込みを行わないため、一時停止時間は自然に含まれず、録音ファイル内の位置と一致する。AACもエンコーダへ渡したPCMフレーム数で数えるため、WAVと同じ基準になる
 2. **スレッド安全性**: `addMarker()`（UI・通知アクションのスレッド）と、`readLoop()`内のフレーム加算・part切り替え（`maybeRotate()`）・part終了が競合しないよう、これらを同一ロック（`markerLock`）で保護する。これにより、マーカーは必ず「その時点で書き込み中のpart」のファイルへ記録される
 3. **保存形式**: 書式は純粋関数`MarkerLabelFormat`（`audio/MarkerLabelFormat.kt`）に切り出し、単体テストで検証する。1行 = `<秒(小数6桁)>\t<秒(小数6桁)>\tmarker<連番> HH:mm:ss\r\n`、UTF-8（BOMなし）。連番は`StereoAudioRecorder`が録音単位（全part通し）で管理する
-4. **書き込みの流れ**: 作業ディレクトリ（`cacheDir/recording_tmp`）上の`<partファイルのベース名>_markers.txt`へ、押すたびに`FileOutputStream(append = true)`で1行追記して閉じる（flush）。マーカーが無いpartではファイルを作らない。part終了時は`AudioFileWriterResult.markerSidecarPath`に記録し、`RecordingService.finalizeRecording()`が`.chain.json`と同様に保存先フォルダへコピー（MIME `text/plain`）して作業ファイルを削除する
+4. **書き込みの流れ**: 作業ディレクトリ（`filesDir/recording_work/<録音ID>/`、4.15節）上の`<partファイルのベース名>_markers.txt`へ、押すたびに`FileOutputStream(append = true)`で1行追記して閉じる（flush）。マーカーが無いpartではファイルを作らない。part終了時は`AudioFileWriterResult.markerSidecarPath`に記録し、`RecordingService.finalizeRecording()`が`.chain.json`と同様に保存先フォルダへコピー（MIME `text/plain`）して作業ファイルを削除する
 5. **UI・通知**: `RecordingUiState.markerCount`でホーム画面と通知に件数を表示する。ホーム画面はRECORDING中のみ「マーカー」ボタンを表示し、通知はRECORDING中のみ`ACTION_MARKER`アクションを追加する（一時停止中・モニタリング中は表示しない）。記録できたら`Vibrator`で短く（50ms）振動させる（`VIBRATE`権限を追加）
 6. **サイドカーとしての扱い**: `SafStorageManager.deleteRecordingFiles()`は、削除する音声ファイル名のベース名に`_markers.txt`を付けたファイルを同じフォルダで探し、あれば削除する（`.chain.json`と同じ扱い）。`renameRecordingFiles()`は、改名する各part（`oldBase(_partN)?`）に対応する`_markers.txt`も同じ接尾辞で`newBase`へ改名し、同名衝突の確認対象にも含める。`RecordingFolderScanner`は`.wav`/`.m4a`だけを取り込むため、`_markers.txt`は取り込まれない
+
+### 4.15 録音データの保存の確実性（SPEC.md 3.4.1、issue #44 / #40）
+
+1. **作業ディレクトリ**: `storage/RecordingWorkspace` が録音ごとの作業ディレクトリ `filesDir/recording_work/<録音ID>/` を管理する。録音開始時（`StereoAudioRecorder.start()`/`beginRecordingFromMonitoring()`の前）に作成し、同ディレクトリへ録音情報 `session.json`（`PendingRecordingManifest`）を書く。part・`.chain.json`等の作業ファイルもすべてこのディレクトリに置く
+2. **`PendingRecordingManifest`**（kotlinx.serialization、`storage/PendingRecordingManifest.kt`）: `recordingId`、`baseName`、`folderUri`、品質（`formatType`/`sampleRateHz`/`bitDepth`/`aacBitrateBps`）、`createdAtEpochMs`、開始時刻証明（`startCertificateFileUri`/`startCertificateIssuedAtEpochMs`、発行完了時に追記）、`parts`（partファイル名ごとの `PendingPart`: `finalized`、`durationMs`、`sizeBytes`、`chainFileName`、`savedUri`、`copyingUri`）。更新は同ディレクトリの一時ファイルへ書いてから`renameTo`で置き換える（書き込み途中で強制終了しても壊れた`session.json`を残さない）。part確定時（`RecorderListener.onPartFinished`）に`finalized=true`・長さ・サイズを記録する
+3. **WAVヘッダの先行書き込み**: `WavFileWriter.start()` は44バイトのゼロ埋めではなく、サイズフィールドを0とした正しいヘッダ（fmtチャンクを含む）を先に書く。ヘッダの組み立て・修復は純粋ロジック `audio/WavHeader` に切り出す。強制終了後の修復時は、ファイル先頭のfmtチャンクからチャンネル数・bit深度を読み、`dataSize = (ファイル長 - 44)` をフレーム長（`blockAlign`）の倍数へ切り捨て、RIFF/dataのサイズフィールドを書き直す（端数はファイルごと切り詰める）
+4. **保存処理（`storage/RecordingSaver`）**: 作業ディレクトリのpartを番号順に保存先へコピーする。partごとに
+   - 保存先にファイルを作成したら、コピー前にそのURIを`copyingUri`として`session.json`へ記録する
+   - `SafStorageManager.copyLocalFileIntoUri()` は進捗コールバック付きでコピーする（コピー済みバイト数を通知）
+   - 成功したら`savedUri`を記録して`copyingUri`を消し、作業ファイル（part本体・`.chain.json`）を削除する。読み取り専用化（9.6）もここで行う
+   - 失敗したら保存先に作成したファイルを`DocumentsContract.deleteDocument`で削除し、作業ファイルは残す。次のpartの保存は続行する
+   - 全partの保存に成功したら作業ディレクトリごと削除する。1partでも失敗した場合は作業ディレクトリを残す（`session.json`の`savedUri`で保存済みpartを判別し、次回は未保存partだけを保存する）
+5. **メタデータ登録**: 1partでも保存できたら、`recordingId`を`id`とする`RecordingMetadata`を登録する（`fileUri`は最初に保存したpart、長さ・サイズは保存済みpartの合計）。既に同じ`id`が登録済み（前回の部分保存）の場合は`updateRecording`で合計値を更新する。新規登録時のみ`CustodyAction.CREATED`を記録し、`RecordingPostProcessor`（端末署名・TSA。従来の`RecordingService.finalizeRecording()`後半を切り出したもの）を実行する
+6. **停止処理のバックグラウンド化**: `RecordingService.stopRecording()` は状態を`STOPPING`にしてすぐ戻り、`serviceScope`の`Dispatchers.IO`上で `recorder.stop()` → `RecordingSaver` → メタデータ登録を行う。完了後にメインスレッドで`IDLE`へ戻し、`PARTIAL_WAKE_LOCK`解放・`stopForeground`・`stopSelf`する。進捗は`RecordingUiState.saveProgressPercent`（0〜100）で公開し、通知（タイトル「保存中…」、本文に%、操作ボタンなし）を1%刻みで更新する。`STOPPING`中は`startRecording()`/`startMonitoring()`を受け付けない（既存の`IDLE`判定）
+7. **`StereoAudioRecorder.stop()`の終了待ち**: `running=false`の後、読み取りスレッドの終了を待つ。2秒待っても終わらない場合は`AudioRecord.stop()`でブロッキング読み取りを解除してから、スレッドが終わるまで待つ。書き込み中のファイルを先に閉じることはしない
+8. **未保存の録音の回収（`storage/PendingRecordingRecovery`）**: `filesDir/recording_work/`配下で`session.json`を持つディレクトリを列挙し、`ActiveRecordingSessions`（プロセス内の録音中・保存中の録音IDの集合。`RecordingService`が録音開始時に追加し、保存処理の終了時に除く）に含まれないものを対象にする。ディレクトリ内のpartファイルを列挙して種類を判定する純粋ロジック `PendingRecoveryPlanner` は、partごとに「確定済み」「WAV修復が必要（`finalized=false`のWAV）」「未確定AAC（そのまま保存）」「保存済み（`savedUri`あり、ファイル無し）」を判定する。`copyingUri`が残っているpartは、先にそのURIのドキュメントを削除してから保存し直す。その後4〜5と同じ処理を行う。`session.json`の無いディレクトリは対象外とし、削除もしない
+   - 呼び出し: `HqRecorderApp.onCreate()`のバックグラウンド処理と、`RecordingListViewModel.syncWithFolders()`の先頭（フォルダ走査の前。保存したpartがインポート扱いで二重登録されないようにするため）。同時実行しないよう`Mutex`で直列化する
+   - 結果（保存できた録音数・保存できなかった録音数・残っている未保存の録音数）を返し、一覧画面に表示する
+9. **既存の`cacheDir/recording_tmp/`**: 旧バージョンの作業ファイルには`session.json`が無いため回収対象外とする（触らない。キャッシュとしてOSに削除される）
 
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
 | 項目 | 採用した設計 | 理由 |
 |---|---|---|
-| 録音時の書き込み先 | 一時的にアプリ内部キャッシュへ書き込み、停止後にSAF宛先へコピー | SAFのUriは提供元（特にクラウド系DocumentsProvider）によってはシーク不可なストリームしか得られず、WAVヘッダの後書き（サイズ確定）ができない。ローカルの`RandomAccessFile`で確定してからコピーする方式にして信頼性を優先した。 |
+| 録音時の書き込み先 | 一時的にアプリ内部領域（`filesDir/recording_work/`）へ書き込み、停止後にSAF宛先へコピー | SAFのUriは提供元（特にクラウド系DocumentsProvider）によってはシーク不可なストリームしか得られず、WAVヘッダの後書き（サイズ確定）ができない。ローカルの`RandomAccessFile`で確定してからコピーする方式にして信頼性を優先した。当初は`cacheDir`を使っていたが、ストレージ逼迫時にOSが長時間録音中のファイルを削除し得るため、`filesDir`へ変更した（issue #44）。停止時に録音サイズ分の空き容量が追加で必要になる点は許容する。 |
 | 録音履歴の永続化 | Room DBではなくJSONファイル（kotlinx.serialization） | 件数が数千件規模になりにくいICレコーダー用途では過剰。KSP/アノテーション処理の依存を減らしビルドの堅牢性を優先。 |
 | 証明書の自動リトライ | WorkManagerではなく、一覧画面からの手動再試行 | 初期リリースではネットワーク制約付きバックグラウンドジョブの複雑さを避けた。将来WorkManagerへの置き換えは容易な構造にしている。 |
 | 通話等によるマイク割り込み処理 | `AudioManager`のAudioFocusコールバックのみで検知（4.7節） | AudioFocus APIは本来再生用だが、通話アプリ等は着信/通話開始時に`AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`相当でフォーカスを要求するため、間接的な割り込み検知の手段として利用する。`PhoneStateListener`/`READ_PHONE_STATE`によるより厳密な通話状態検知や、Bluetooth接続変化の個別ブロードキャスト受信は権限スコープ拡大・実装コストの観点からスコープ外とし、将来の拡張ポイントとする。 |
