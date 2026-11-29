@@ -157,19 +157,34 @@ class StereoAudioRecorder(
 
     fun resume() { paused.set(false) }
 
+    /**
+     * 録音を停止し、書き込み中のpartを確定する。読み取りスレッドが書き込みを終えてからpartを閉じる
+     * (書き込み途中のファイルを閉じない、DESIGN.md 4.15)。ブロッキング読み取りで2秒以内に終わらない場合は
+     * AudioRecord.stop()で読み取りを解除してから終了を待つ。数秒かかり得るためメインスレッドから呼ばないこと。
+     */
     fun stop() {
         running.set(false)
-        readThread?.join(2_000)
+        val record = audioRecord
+        readThread?.let { thread ->
+            thread.join(2_000)
+            if (thread.isAlive) {
+                record?.let { runCatching { it.stop() } }
+                thread.join()
+            }
+        }
         readThread = null
         chainThread?.interrupt()
         chainThread?.join(2_000)
         chainThread = null
-        audioRecord?.let { record ->
-            runCatching { record.stop() }
-            record.release()
+        record?.let {
+            runCatching { it.stop() }
+            it.release()
         }
         audioRecord = null
-        synchronized(markerLock) { closeCurrentPart() }
+        synchronized(markerLock) {
+            closeCurrentPart()
+            writer = null
+        }
     }
 
     /**

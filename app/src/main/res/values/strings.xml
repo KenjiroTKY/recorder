@@ -5,6 +5,8 @@
     <string name="action_pause">一時停止</string>
     <string name="action_resume">再開</string>
     <string name="action_stop">停止</string>
+    <string name="notification_saving_title">保存中…</string>
+    <string name="notification_saving_text">保存先へ書き込んでいます %1$d%%</string>
     <string name="action_marker">マーカー</string>
     <string name="notification_marker_count">マーカー %1$d件</string>
 </resources>

@@ -12,7 +12,6 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.audio.AudioFileWriterResult
-import com.hqrecorder.app.audio.MarkerLabelFormat
 import com.hqrecorder.app.audio.AudioFocusAction
 import com.hqrecorder.app.audio.AudioFocusChangeType
 import com.hqrecorder.app.audio.AudioFocusDecision
@@ -23,15 +22,12 @@ import com.hqrecorder.app.audio.RecorderListener
 import com.hqrecorder.app.audio.RecordingFileNaming
 import com.hqrecorder.app.audio.RecordingState
 import com.hqrecorder.app.audio.StereoAudioRecorder
-import com.hqrecorder.app.audio.totalDurationMs
-import com.hqrecorder.app.audio.totalSizeBytes
 import com.hqrecorder.app.certificate.Sha256
 import com.hqrecorder.app.certificate.TimestampClient
-import com.hqrecorder.app.certificate.custody.CustodyAction
 import com.hqrecorder.app.settings.AudioFocusPolicy
-import com.hqrecorder.app.storage.CertificateStatus
-import com.hqrecorder.app.storage.ReadOnlyStatus
-import com.hqrecorder.app.storage.RecordingMetadata
+import com.hqrecorder.app.storage.ActiveRecordingSessions
+import com.hqrecorder.app.storage.PendingPart
+import com.hqrecorder.app.storage.PendingRecordingManifest
 import com.hqrecorder.app.storage.SafStorageManager
 import com.hqrecorder.app.time.ClockReliabilityChecker
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +43,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.SecureRandom
 import java.util.Date
@@ -66,6 +63,8 @@ data class RecordingUiState(
      * ユーザーが手動でゲインを操作するまで（[RecordingService.clearAutoGainReductionNotice]）保持し続ける。
      */
     val autoGainReductionDb: Float? = null,
+    /** 停止後の保存処理(STOPPING)の進捗(0〜100)。保存中以外はnull(SPEC.md 3.4.1)。 */
+    val saveProgressPercent: Int? = null,
     /** その録音の「今鳴った」マーカー件数（全part通し、SPEC.md 3.13、issue #41）。 */
     val markerCount: Int = 0
 )
@@ -85,7 +84,6 @@ class RecordingService : Service(), RecorderListener {
     private var currentFolderUri: Uri? = null
     private var currentBaseName: String = ""
     private var currentRecordingId: String = ""
-    private val partResults = mutableListOf<AudioFileWriterResult>()
     private var startCertificateJob: Deferred<StartCertificateResult?>? = null
 
     private var clockReliabilityJob: Deferred<ClockReliabilityChecker.CheckResult>? = null
@@ -170,9 +168,9 @@ class RecordingService : Service(), RecorderListener {
         currentFolderUri = folderUri
         currentRecordingId = UUID.randomUUID().toString()
         currentBaseName = RecordingFileNaming.baseName(Date(), quality)
-        partResults.clear()
         accumulatedPauseMs = 0L
         pausedByFocusLoss = false
+        val workDir = prepareWorkspace(quality, folderUri)
 
         startForeground(NOTIFICATION_ID, notificationHelper.buildNotification(RecordingState.RECORDING, 0L))
         acquireWakeLock()
@@ -188,11 +186,9 @@ class RecordingService : Service(), RecorderListener {
                 newRecorder.setAutoGainReductionEnabled(it.autoGainReductionEnabled)
             }
         }
-        newRecorder.start(quality, workDir = cacheWorkDir(), baseFileName = currentBaseName, preferUnprocessed = preferUnprocessed)
+        newRecorder.start(quality, workDir = workDir, baseFileName = currentBaseName, preferUnprocessed = preferUnprocessed)
         startElapsedRealtime = SystemClock.elapsedRealtime()
-        startCertificateJob = serviceScope.async(Dispatchers.IO) {
-            issueStartCertificate(folderUri, currentBaseName)
-        }
+        startCertificateJob = launchStartCertificate(folderUri)
 
         clockReliabilityJob = serviceScope.async(Dispatchers.IO) {
             (application as HqRecorderApp).container.clockReliabilityChecker.check()
@@ -218,18 +214,16 @@ class RecordingService : Service(), RecorderListener {
         currentFolderUri = folderUri
         currentRecordingId = UUID.randomUUID().toString()
         currentBaseName = RecordingFileNaming.baseName(Date(), activeQuality)
-        partResults.clear()
         accumulatedPauseMs = 0L
         pausedByFocusLoss = false
+        val workDir = prepareWorkspace(activeQuality, folderUri)
 
         startForeground(NOTIFICATION_ID, notificationHelper.buildNotification(RecordingState.RECORDING, 0L))
         acquireWakeLock()
 
-        activeRecorder.beginRecordingFromMonitoring(workDir = cacheWorkDir(), baseFileName = currentBaseName)
+        activeRecorder.beginRecordingFromMonitoring(workDir = workDir, baseFileName = currentBaseName)
         startElapsedRealtime = SystemClock.elapsedRealtime()
-        startCertificateJob = serviceScope.async(Dispatchers.IO) {
-            issueStartCertificate(folderUri, currentBaseName)
-        }
+        startCertificateJob = launchStartCertificate(folderUri)
 
         clockReliabilityJob = serviceScope.async(Dispatchers.IO) {
             (application as HqRecorderApp).container.clockReliabilityChecker.check()
@@ -353,137 +347,113 @@ class RecordingService : Service(), RecorderListener {
         audioManager?.abandonAudioFocus(audioFocusChangeListener)
     }
 
+    /**
+     * 録音を停止して保存先へ保存する。保存(数GBのコピーになり得る)はバックグラウンドで行い、
+     * 完了するまでForeground ServiceとWakeLockを維持する(SPEC.md 3.4.1、issue #40/#44)。
+     */
     fun stopRecording() {
-        if (_uiState.value.state == RecordingState.IDLE) return
-        _uiState.value = _uiState.value.copy(state = RecordingState.STOPPING)
-        recorder?.stop()
+        val state = _uiState.value.state
+        if (state != RecordingState.RECORDING && state != RecordingState.PAUSED) return
+        _uiState.value = _uiState.value.copy(state = RecordingState.STOPPING, saveProgressPercent = 0)
+        notificationHelper.notify(NOTIFICATION_ID, notificationHelper.buildSavingNotification(0))
+        val stoppingRecorder = recorder
         recorder = null
-        releaseWakeLock()
         abandonAudioFocus()
         audioFocusPolicyCollectorJob?.cancel()
-        finalizeRecording()
-        _uiState.value = RecordingUiState(state = RecordingState.IDLE)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        val recordingId = currentRecordingId
+
+        serviceScope.launch(Dispatchers.IO) {
+            val errorMessage = try {
+                stoppingRecorder?.stop()
+                finalizeRecording(recordingId)
+            } catch (e: Exception) {
+                "保存に失敗しました: ${e.message}"
+            } finally {
+                ActiveRecordingSessions.remove(recordingId)
+            }
+            withContext(Dispatchers.Main) {
+                releaseWakeLock()
+                _uiState.value = RecordingUiState(state = RecordingState.IDLE, errorMessage = errorMessage)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
-    private fun finalizeRecording() {
-        val folderUri = currentFolderUri ?: return
+    /** @return 保存に失敗したpartがある場合のエラーメッセージ。すべて保存できた場合はnull */
+    private suspend fun finalizeRecording(recordingId: String): String? {
         val app = application as HqRecorderApp
-        val repo = app.container.recordingRepository
-
-        val destUris = mutableListOf<Uri>()
-        val copiedParts = mutableListOf<AudioFileWriterResult>()
-        val readOnlyStatuses = mutableListOf<ReadOnlyStatus>()
-
-        for (part in partResults) {
-            val localFile = File(part.filePath)
-            val mime = if (currentQuality.formatType == AudioFormatType.WAV) "audio/wav" else "audio/mp4"
-            runCatching {
-                val destUri = SafStorageManager.createFileInFolder(this, folderUri, localFile.name, mime)
-                    ?: throw IllegalStateException("保存先にファイルを作成できません")
-                SafStorageManager.copyLocalFileIntoUri(this, localFile, destUri)
-                destUris.add(destUri)
-                copiedParts.add(part)
-                readOnlyStatuses.add(SafStorageManager.tryMakeReadOnly(destUri))
-            }.onFailure {
-                _uiState.value = _uiState.value.copy(errorMessage = "保存に失敗しました: ${it.message}")
-            }
-            localFile.delete()
-
-            part.chainSidecarPath?.let { chainSidecarPath ->
-                val chainFile = File(chainSidecarPath)
-                runCatching {
-                    if (chainFile.exists()) {
-                        val chainDestUri = SafStorageManager.createFileInFolder(this, folderUri, chainFile.name, "application/json")
-                            ?: throw IllegalStateException("区間ハッシュチェーンファイルを作成できません")
-                        SafStorageManager.copyLocalFileIntoUri(this, chainFile, chainDestUri)
-                    }
-                }
-                chainFile.delete()
-            }
-
-            // 「今鳴った」マーカー（SPEC.md 3.13）も各partと同じ保存先フォルダへコピーする。
-            part.markerSidecarPath?.let { markerSidecarPath ->
-                val markerFile = File(markerSidecarPath)
-                runCatching {
-                    if (markerFile.exists()) {
-                        val markerDestUri = SafStorageManager.createFileInFolder(
-                            this, folderUri, markerFile.name, MarkerLabelFormat.MIME_TYPE
-                        ) ?: throw IllegalStateException("マーカーファイルを作成できません")
-                        SafStorageManager.copyLocalFileIntoUri(this, markerFile, markerDestUri)
-                    }
-                }.onFailure {
-                    _uiState.value = _uiState.value.copy(errorMessage = "マーカーの保存に失敗しました: ${it.message}")
-                }
-                markerFile.delete()
+        var lastNotifiedPercent = -1
+        val outcome = app.container.recordingSaver.save(recordingId) { percent ->
+            _uiState.value = _uiState.value.copy(saveProgressPercent = percent)
+            if (percent != lastNotifiedPercent) {
+                lastNotifiedPercent = percent
+                notificationHelper.notify(NOTIFICATION_ID, notificationHelper.buildSavingNotification(percent))
             }
         }
 
-        if (destUris.isEmpty()) return
-
-        val readOnlyStatus = when {
-            readOnlyStatuses.isEmpty() -> null
-            readOnlyStatuses.all { it == ReadOnlyStatus.APPLIED } -> ReadOnlyStatus.APPLIED
-            readOnlyStatuses.any { it == ReadOnlyStatus.FAILED } -> ReadOnlyStatus.FAILED
-            else -> ReadOnlyStatus.UNSUPPORTED
-        }
-
-        val metadata = RecordingMetadata(
-            id = currentRecordingId,
-            displayName = currentBaseName,
-            fileUri = destUris.first().toString(),
-            folderUri = folderUri.toString(),
-            createdAtEpochMs = System.currentTimeMillis(),
-            durationMs = copiedParts.totalDurationMs(),
-            fileSizeBytes = copiedParts.totalSizeBytes(),
-            formatType = currentQuality.formatType.name,
-            sampleRateHz = currentQuality.sampleRateHz,
-            bitDepth = currentQuality.bitDepth,
-            aacBitrateBps = currentQuality.aacBitrateBps,
-            certificateStatus = CertificateStatus.NONE.name,
-            readOnlyStatus = readOnlyStatus?.name
-        )
-        repo.addRecording(metadata)
-        app.container.custodyLogManager.append(CustodyAction.CREATED, metadata.id, metadata.createdAtEpochMs)
-
-        val pendingStartCertificateJob = startCertificateJob
-        serviceScope.launch {
-            var current = metadata
-            val clockResult = clockReliabilityJob?.await()
-            val startCert = pendingStartCertificateJob?.await()
-            if (clockResult != null || startCert != null) {
-                current = current.copy(
-                    clockReliability = clockResult?.reliability?.name,
-                    clockOffsetMs = clockResult?.offsetMs,
+        val metadata = outcome.metadata
+        if (outcome.isNewRecording && metadata != null) {
+            val pendingStartCertificateJob = startCertificateJob
+            val pendingClockJob = clockReliabilityJob
+            app.container.applicationScope.launch {
+                val clockResult = runCatching { pendingClockJob?.await() }.getOrNull()
+                val startCert = runCatching { pendingStartCertificateJob?.await() }.getOrNull()
+                app.container.recordingPostProcessor.process(
+                    metadata = metadata,
+                    clockResult = clockResult,
                     startCertificateFileUri = startCert?.fileUri,
                     startCertificateIssuedAtEpochMs = startCert?.issuedAtEpochMs
                 )
-                repo.updateRecording(current)
             }
+        }
 
-            val settings = app.container.settingsRepository.settingsFlow.first()
+        // 「今鳴った」マーカー（SPEC.md 3.13）はRecordingSaverが各partと一緒に保存先へコピーする。
+        if (outcome.isComplete) return outcome.markerErrorMessage
+        return "保存できなかった部分があります（${outcome.failedParts}件）。" +
+            "録音データはアプリ内に残してあり、録音一覧を開くと保存し直します。" +
+            (outcome.errorMessage?.let { "\n原因: $it" } ?: "") +
+            (outcome.markerErrorMessage?.let { "\n$it" } ?: "")
+    }
 
-            if (settings.certificateEnabled) {
-                val signResult = runCatching { app.container.deviceSigningManager.sign(current) }.getOrNull()
-                if (signResult != null) {
-                    current = current.copy(
-                        signatureFileUri = signResult.signatureFileUri,
-                        publicKeyFileUri = signResult.publicKeyFileUri
-                    )
-                    repo.updateRecording(current)
+    /**
+     * 録音ごとの作業ディレクトリと録音情報(session.json)を作成し、回収処理の対象外として登録する
+     * (SPEC.md 3.4.1、DESIGN.md 4.15)。
+     */
+    private fun prepareWorkspace(quality: AudioQuality, folderUri: Uri): File {
+        ActiveRecordingSessions.add(currentRecordingId)
+        val workspace = (application as HqRecorderApp).container.recordingWorkspace
+        return workspace.create(
+            PendingRecordingManifest(
+                recordingId = currentRecordingId,
+                baseName = currentBaseName,
+                folderUri = folderUri.toString(),
+                formatType = quality.formatType.name,
+                sampleRateHz = quality.sampleRateHz,
+                bitDepth = quality.bitDepth,
+                aacBitrateBps = quality.aacBitrateBps,
+                createdAtEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    /** 開始時刻証明を発行し、結果をsession.jsonにも記録する(強制終了後の回収時にも紐付けられるように)。 */
+    private fun launchStartCertificate(folderUri: Uri): Deferred<StartCertificateResult?> {
+        val recordingId = currentRecordingId
+        val baseName = currentBaseName
+        return serviceScope.async(Dispatchers.IO) {
+            val result = issueStartCertificate(folderUri, baseName)
+            if (result != null) {
+                runCatching {
+                    (application as HqRecorderApp).container.recordingWorkspace.update(recordingId) {
+                        it.copy(
+                            startCertificateFileUri = result.fileUri,
+                            startCertificateIssuedAtEpochMs = result.issuedAtEpochMs
+                        )
+                    }
                 }
             }
-
-            if (settings.certificateEnabled && settings.tsaUrl.isNotBlank()) {
-                val pending = current.copy(certificateStatus = CertificateStatus.PENDING.name)
-                repo.updateRecording(pending)
-                app.container.certificateManager.issueCertificate(
-                    recording = pending,
-                    tsaUrl = settings.tsaUrl,
-                    authHeader = settings.tsaAuthHeader
-                )
-            }
+            result
         }
     }
 
@@ -512,8 +482,6 @@ class RecordingService : Service(), RecorderListener {
         }.getOrNull()
     }
 
-    private fun cacheWorkDir(): File = File(cacheDir, "recording_tmp").apply { mkdirs() }
-
     private fun acquireWakeLock() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HqRecorder:RecordingWakeLock").apply {
@@ -531,8 +499,22 @@ class RecordingService : Service(), RecorderListener {
         _uiState.value = _uiState.value.copy(level = level)
     }
 
+    /** partが確定したらsession.jsonへ記録する(以後の回収ではヘッダ修復不要の確定済みpartとして扱う)。 */
     override fun onPartFinished(result: AudioFileWriterResult) {
-        partResults.add(result)
+        val fileName = File(result.filePath).name
+        val chainFileName = result.chainSidecarPath?.let { File(it).name }
+        runCatching {
+            (application as HqRecorderApp).container.recordingWorkspace.update(currentRecordingId) { m ->
+                m.withPart(fileName) {
+                    PendingPart(
+                        finalized = true,
+                        durationMs = result.durationMs,
+                        sizeBytes = result.fileSizeBytes,
+                        chainFileName = chainFileName
+                    )
+                }
+            }
+        }
     }
 
     override fun onError(error: Throwable) {

@@ -9,6 +9,7 @@ import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.certificate.CertificateVerifier
 import com.hqrecorder.app.certificate.VerificationResult
 import com.hqrecorder.app.certificate.custody.CustodyAction
+import com.hqrecorder.app.storage.PendingRecordingRecovery
 import com.hqrecorder.app.storage.RecordingAnnotation
 import com.hqrecorder.app.storage.RecordingLock
 import com.hqrecorder.app.storage.RecordingMetadata
@@ -48,6 +49,16 @@ class RecordingListViewModel(application: Application) : AndroidViewModel(applic
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val recovery = app.container.pendingRecordingRecovery
+
+    /** 作業領域に残っている未保存の録音の数(SPEC.md 3.4.1)。 */
+    private val _pendingRecordingCount = MutableStateFlow(0)
+    val pendingRecordingCount: StateFlow<Int> = _pendingRecordingCount.asStateFlow()
+
+    /** 未保存の録音を回収したときの結果メッセージ(SPEC.md 3.4.1)。 */
+    private val _recoveryMessage = MutableStateFlow<String?>(null)
+    val recoveryMessage: StateFlow<String?> = _recoveryMessage.asStateFlow()
+
     init {
         syncWithFolders()
     }
@@ -60,6 +71,12 @@ class RecordingListViewModel(application: Application) : AndroidViewModel(applic
         if (_isSyncing.value) return
         _isSyncing.value = true
         viewModelScope.launch {
+            // 保存したpartがフォルダ走査でインポート扱いにならないよう、回収をフォルダ走査より先に行う(DESIGN.md 4.15)
+            val recoveryResult = runCatching { recovery.recover() }.getOrNull()
+            if (recoveryResult != null) {
+                _pendingRecordingCount.value = recoveryResult.remainingRecordings
+                if (recoveryResult.hasAnything) _recoveryMessage.value = recoveryMessageOf(recoveryResult)
+            }
             val missing = withContext(Dispatchers.IO) {
                 val currentFolder = settingsRepository.settingsFlow.first().saveFolderUri
                 val folderUris = (repo.recordings.value.map { it.folderUri } + listOfNotNull(currentFolder)).toSet()
@@ -293,6 +310,21 @@ class RecordingListViewModel(application: Application) : AndroidViewModel(applic
 
     fun clearDeleteError() {
         _deleteError.value = null
+    }
+
+    fun clearRecoveryMessage() {
+        _recoveryMessage.value = null
+    }
+
+    private fun recoveryMessageOf(result: PendingRecordingRecovery.Result): String = buildString {
+        if (result.recoveredRecordings > 0) {
+            append("保存されていなかった録音 ${result.recoveredRecordings}件を保存先へ保存しました。")
+        }
+        if (result.failedRecordings > 0) {
+            if (isNotEmpty()) append("\n")
+            append("${result.failedRecordings}件の録音を保存できませんでした。保存先フォルダにアクセスできるか確認してください。")
+            append("録音データはアプリ内に残してあり、次に一覧を開いたときに再度保存を試みます。")
+        }
     }
 
     override fun onCleared() {

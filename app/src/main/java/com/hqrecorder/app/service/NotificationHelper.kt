@@ -58,6 +58,21 @@ class NotificationHelper(private val context: Context) {
         return builder.build()
     }
 
+    /**
+     * 停止後の保存処理中の通知(SPEC.md 3.4.1)。操作ボタンは出さず、進捗バーと%を表示する。
+     * 録音中と同じ通知IDで差し替えるため、Foreground Serviceの通知として保存完了まで表示され続ける。
+     */
+    fun buildSavingNotification(percent: Int): Notification =
+        NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_save)
+            .setContentTitle(context.getString(R.string.notification_saving_title))
+            .setContentText(context.getString(R.string.notification_saving_text, percent))
+            .setProgress(100, percent, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent())
+            .build()
+
     fun notify(id: Int, notification: Notification) {
         manager.notify(id, notification)
     }
