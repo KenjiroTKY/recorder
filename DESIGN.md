@@ -178,6 +178,15 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 5. **画面非表示での自動停止**: Foreground Service化しないため、ホーム画面がフォアグラウンドで可視である間のみ動作する前提とする。`HomeScreen`は`LocalLifecycleOwner`の`Lifecycle.Event.ON_STOP`（アプリのバックグラウンド化・画面消灯）と、Composableの`onDispose`（他画面への遷移によりHome画面がコンポジションから外れる場合。`HomeViewModel`自体はNav Composeのバックスタックに残るため`onCleared()`では検知できない）の両方で`HomeViewModel.stopMonitoring()`を呼ぶ。`RecordingService.stopMonitoring()`は現在の状態が`MONITORING`でなければ何もしないため、録音中（Foreground Service動作中）に誤って停止させることはない
 6. モニタリング中のゲインスライダーは`HomeScreen`内に`GainSliderSection`として実装し、`SettingsScreen`のスライダーと同じ`AppSettings.gainDb`（`HomeViewModel.setGainDb()` → `SettingsRepository.updateGainDb()`）を操作する。両画面はどちらも`SettingsRepository.settingsFlow`を購読するため、一方の操作がもう一方にも即座に反映される
 
+### 4.14 「今鳴った」マーカー（SPEC.md 3.13、issue #41）
+
+1. **位置の算出**: `StereoAudioRecorder`は現在のpartへ書き込んだフレーム数（`partFramesWritten`、`openNewPart()`で0にリセット）を`readLoop()`内で加算する。`addMarker()`は`partFramesWritten / sampleRate`を秒として採用する。一時停止中は`readLoop()`が読み取り・書き込みを行わないため、一時停止時間は自然に含まれず、録音ファイル内の位置と一致する。AACもエンコーダへ渡したPCMフレーム数で数えるため、WAVと同じ基準になる
+2. **スレッド安全性**: `addMarker()`（UI・通知アクションのスレッド）と、`readLoop()`内のフレーム加算・part切り替え（`maybeRotate()`）・part終了が競合しないよう、これらを同一ロック（`markerLock`）で保護する。これにより、マーカーは必ず「その時点で書き込み中のpart」のファイルへ記録される
+3. **保存形式**: 書式は純粋関数`MarkerLabelFormat`（`audio/MarkerLabelFormat.kt`）に切り出し、単体テストで検証する。1行 = `<秒(小数6桁)>\t<秒(小数6桁)>\tmarker<連番> HH:mm:ss\r\n`、UTF-8（BOMなし）。連番は`StereoAudioRecorder`が録音単位（全part通し）で管理する
+4. **書き込みの流れ**: 作業ディレクトリ（`cacheDir/recording_tmp`）上の`<partファイルのベース名>_markers.txt`へ、押すたびに`FileOutputStream(append = true)`で1行追記して閉じる（flush）。マーカーが無いpartではファイルを作らない。part終了時は`AudioFileWriterResult.markerSidecarPath`に記録し、`RecordingService.finalizeRecording()`が`.chain.json`と同様に保存先フォルダへコピー（MIME `text/plain`）して作業ファイルを削除する
+5. **UI・通知**: `RecordingUiState.markerCount`でホーム画面と通知に件数を表示する。ホーム画面はRECORDING中のみ「マーカー」ボタンを表示し、通知はRECORDING中のみ`ACTION_MARKER`アクションを追加する（一時停止中・モニタリング中は表示しない）。記録できたら`Vibrator`で短く（50ms）振動させる（`VIBRATE`権限を追加）
+6. **サイドカーとしての扱い**: `SafStorageManager.deleteRecordingFiles()`は、削除する音声ファイル名のベース名に`_markers.txt`を付けたファイルを同じフォルダで探し、あれば削除する（`.chain.json`と同じ扱い）。`renameRecordingFiles()`は、改名する各part（`oldBase(_partN)?`）に対応する`_markers.txt`も同じ接尾辞で`newBase`へ改名し、同名衝突の確認対象にも含める。`RecordingFolderScanner`は`.wav`/`.m4a`だけを取り込むため、`_markers.txt`は取り込まれない
+
 ## 5. 設計判断・簡略化した点（MVPでの割り切り）
 
 | 項目 | 採用した設計 | 理由 |
@@ -193,6 +202,7 @@ WAVヘッダのサイズフィールドは32bitのため、1パートあたり�
 | 入力ソース優先順位の切替トリガー | 独立した「生音優先/動画マイク優先」トグルを新設せず、既存の`AppSettings.certificateEnabled`（電子証明書付与ON/OFF）をそのままソース選択のトリガーに流用する | 電子証明書は証拠性を重視するユーザーが有効化する設定であり、「証拠性のためAGC非適用の生音が欲しい」というニーズと一致する。新規トグルによるUIの複雑化・設定間の不整合（証明書はONだがCAMCORDER優先、等）を避けた。 |
 | クリッピング時の自動ゲイン低減の追従方式 | クリップ検出のたびに固定ステップ(3dB)で下げるシンプルな比例なしの制御とし、500msのクールダウンのみで過剰追従を防ぐ。ゲインを自動で上げ直す機構は持たない | 本格的なAGC（ピーク検出の平滑化、リリースタイムを持つ復帰制御等）は実装・検証コストが高く、MVPでは「音割れの致命的な悪化を防ぐ」という目的に対して過剰と判断した。上げ直しを自動化しないのは、無音区間明けの急な大声等で意図せずゲインが上がり再度クリップする振動を避けるため。ユーザーが手動で上げ直す操作は引き続き可能（SPEC.md 3.8参照）。 |
 | 音量確認モニタリングのバックグラウンド継続（issue #31） | Foreground Service化・WakeLock取得を行わず、ホーム画面がフォアグラウンド表示中のみ動作させる（画面非表示で自動停止、4.13節） | 録音ファイルを生成しない一時的な事前チェック用途であり、本番録音（3.4）のような画面オフ長時間動作の要件はない。常時通知やWakeLockを避けることで実装・UI双方をシンプルに保てる。バックグラウンド継続が必要な用途が今後出てきた場合の拡張ポイントとして`beginFileOutput()`/`beginRecordingFromMonitoring()`の分離構造を用意してある。 |
+| 「今鳴った」マーカーの保存先（issue #41） | 録音本体と同じく作業領域へ追記し、停止時に保存先へコピーする（保存先へ直接追記しない、4.14節） | SAFのプロバイダによっては追記モードで開けないものがあるため。録音本体も作業領域にあり、異常終了時は本体も失われるので、マーカーだけを先に保存先へ書いても実用上の意味が小さい。 |
 
 ## 6. 権限とマニフェスト
 
