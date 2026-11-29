@@ -40,13 +40,36 @@ object SafStorageManager {
         return dir.createFile(mimeType, displayName)?.uri
     }
 
-    fun copyLocalFileIntoUri(context: Context, localFile: File, destUri: Uri) {
-        val out = context.contentResolver.openOutputStream(destUri)
+    /**
+     * ローカルファイルを保存先ドキュメントへコピーする。[onBytesCopied]にはコピーした増分バイト数を渡す
+     * (保存中の進捗表示用、SPEC.md 3.4.1)。
+     */
+    fun copyLocalFileIntoUri(
+        context: Context,
+        localFile: File,
+        destUri: Uri,
+        onBytesCopied: (Long) -> Unit = {}
+    ) {
+        val out = context.contentResolver.openOutputStream(destUri, "w")
             ?: throw IllegalStateException("保存先に書き込めません: $destUri")
         out.use { output ->
-            localFile.inputStream().use { input -> input.copyTo(output) }
+            localFile.inputStream().use { input ->
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    onBytesCopied(read.toLong())
+                }
+            }
         }
     }
+
+    /** 保存先のドキュメントを削除する(保存失敗時に0B・途中までのファイルを残さないため、SPEC.md 3.4.1)。 */
+    fun deleteDocument(context: Context, uri: Uri): Boolean =
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+
+    private const val COPY_BUFFER_SIZE = 1 shl 20
 
     fun writeSidecarNextToFile(
         context: Context,

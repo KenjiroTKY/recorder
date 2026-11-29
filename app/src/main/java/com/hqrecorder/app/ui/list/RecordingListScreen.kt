@@ -63,6 +63,8 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
     val missingIds by viewModel.missingIds.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     val annotationMessage by viewModel.annotationMessage.collectAsState()
+    val pendingRecordingCount by viewModel.pendingRecordingCount.collectAsState()
+    val recoveryMessage by viewModel.recoveryMessage.collectAsState()
     var pendingDelete by remember { mutableStateOf<RecordingMetadata?>(null) }
     var pendingUnlock by remember { mutableStateOf<RecordingMetadata?>(null) }
     var lockedDeleteBlocked by remember { mutableStateOf<RecordingMetadata?>(null) }
@@ -94,6 +96,17 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
                 .padding(padding)
                 .fillMaxSize()
         ) {
+            if (pendingRecordingCount > 0) {
+                item(key = "pending_recordings") {
+                    Text(
+                        "未保存の録音があります（${pendingRecordingCount}件）。保存先フォルダにアクセスできるようになると、" +
+                            "一覧を開いたとき・更新したときに保存されます。",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
             items(recordings, key = { it.id }) { recording ->
                 RecordingRow(
                     recording = recording,
@@ -225,6 +238,17 @@ fun RecordingListScreen(onBack: () -> Unit, viewModel: RecordingListViewModel = 
                 viewModel.saveAnnotation(recording, name, note, useFileRename)
                 editing = null
             }
+        )
+    }
+
+    recoveryMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { viewModel.clearRecoveryMessage() },
+            confirmButton = {
+                TextButton(onClick = { viewModel.clearRecoveryMessage() }) { Text("閉じる") }
+            },
+            title = { Text("未保存の録音") },
+            text = { Text(message) }
         )
     }
 

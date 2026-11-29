@@ -17,6 +17,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -157,7 +158,23 @@ fun HomeScreen(
                     Button(onClick = { viewModel.stopRecording() }) { Text("停止") }
                 }
 
-                RecordingState.STOPPING -> Text("保存中...")
+                RecordingState.STOPPING -> Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    val percent = uiState.saveProgressPercent ?: 0
+                    Text("保存中… $percent%", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { percent / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "録音データを保存先へ書き込んでいます。完了までアプリを終了しないでください。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
 
             uiState.errorMessage?.let {
