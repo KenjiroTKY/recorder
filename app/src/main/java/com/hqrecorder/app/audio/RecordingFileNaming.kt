@@ -62,6 +62,23 @@ object RecordingFileNaming {
     }
 
     /**
+     * ファイル名変更(SPEC.md 3.11)で一緒に改名するファイルの改名後の名前を求める。
+     * 対象は各partの音声(`oldBase(_partN)?.ext`)と、各partのマーカーファイル
+     * (`oldBase(_partN)?_markers.txt`、SPEC.md 3.13)。`_partN`は維持する。対象外ならnull。
+     */
+    fun renamedRelatedFileName(fileName: String, oldBase: String, newBase: String, audioExt: String): String? {
+        val base = Regex.escape(oldBase)
+        Regex("^$base(_part\\d+)?\\.${Regex.escape(audioExt)}$").matchEntire(fileName)?.let {
+            return "$newBase${it.groupValues[1]}.$audioExt"
+        }
+        val markerSuffix = MarkerLabelFormat.FILE_SUFFIX
+        Regex("^$base(_part\\d+)?${Regex.escape(markerSuffix)}$").matchEntire(fileName)?.let {
+            return "$newBase${it.groupValues[1]}$markerSuffix"
+        }
+        return null
+    }
+
+    /**
      * 命名規則の安定部分より後ろにあるユーザー付加名を取り出す(SPEC.md 3.11、編集UIの初期値用)。
      * `_partN`は事前に取り除いた前提。付加名が無い/命名規則に一致しない場合は空文字。
      */

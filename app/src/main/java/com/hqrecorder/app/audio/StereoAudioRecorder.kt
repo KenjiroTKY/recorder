@@ -10,6 +10,8 @@ import com.hqrecorder.app.certificate.chain.ChainEntry
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.util.Date
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
@@ -61,6 +63,13 @@ class StereoAudioRecorder(
     // レベルメーターの赤色化・クリッピング回数表示用（SPEC.md 3.8.1、issue #32）。録音開始ごとにreset()する。
     private val leftClipTracker = ClippingTracker()
     private val rightClipTracker = ClippingTracker()
+
+    // 「今鳴った」マーカー（SPEC.md 3.13、issue #41）。addMarker()は録音スレッド以外から呼ばれるため、
+    // フレーム加算・part切り替え・part終了とmarkerLockで排他し、必ず書き込み中のpartへ記録する。
+    private val markerLock = Any()
+    private var partFramesWritten = 0L
+    private var markerCount = 0
+    private var currentPartMarkerFile: File? = null
 
     val isStereo: Boolean get() = effectiveChannelCount == 2
 
@@ -131,9 +140,12 @@ class StereoAudioRecorder(
     }
 
     private fun beginFileOutput() {
-        monitorOnly = false
-        writer = createWriter(quality, effectiveEncoding)
-        openNewPart()
+        synchronized(markerLock) {
+            markerCount = 0
+            writer = createWriter(quality, effectiveEncoding)
+            openNewPart()
+            monitorOnly = false
+        }
         chainThread = Thread(::chainCheckpointLoop, "StereoAudioRecorder-Chain").apply {
             priority = Thread.MIN_PRIORITY
             isDaemon = true
@@ -157,7 +169,32 @@ class StereoAudioRecorder(
             record.release()
         }
         audioRecord = null
-        closeCurrentPart()
+        synchronized(markerLock) { closeCurrentPart() }
+    }
+
+    /**
+     * 「今鳴った」マーカーを、書き込み中のpartの先頭からの録音時間で記録する（SPEC.md 3.13、issue #41）。
+     * 作業ディレクトリ上の `<partのベース名>_markers.txt` へ1行追記して閉じる（押すたびにflush）。
+     * 一時停止中・モニタリング中・ファイル未出力時は記録しない。
+     * part切り替え中は終わるまで待つため、呼び出し側はメインスレッド以外から呼ぶこと。
+     * @return 記録後のその録音のマーカー件数（全part通し）。記録しなかった・書き込みに失敗した場合はnull。
+     */
+    fun addMarker(wallClock: Date = Date()): Int? = synchronized(markerLock) {
+        val path = currentPartFilePath
+        if (monitorOnly || paused.get() || writer == null || path.isEmpty()) return null
+        val audioFile = File(path)
+        val markerFile = File(audioFile.parentFile, MarkerLabelFormat.markerFileNameForAudioFile(audioFile.name))
+        val index = markerCount + 1
+        val line = MarkerLabelFormat.line(
+            MarkerLabelFormat.positionSec(partFramesWritten, quality.sampleRateHz), index, wallClock
+        )
+        val written = runCatching {
+            FileOutputStream(markerFile, true).use { it.write(line.toByteArray(Charsets.UTF_8)) }
+        }.isSuccess
+        if (!written) return null
+        markerCount = index
+        currentPartMarkerFile = markerFile
+        index
     }
 
     @SuppressLint("MissingPermission")
@@ -222,16 +259,21 @@ class StereoAudioRecorder(
         // start()直後(まだ音声データが書き込まれる前)のオフセットを起点にする。
         val headerOffset = writer?.bytesWritten() ?: 0L
         chainRecorder = IntervalHashChainRecorder(chainIntervalMs, initialOffsetBytes = headerOffset)
+        partFramesWritten = 0L
+        currentPartMarkerFile = null
         currentPartFilePath = file.absolutePath
     }
 
+    /** 呼び出し側でmarkerLockを保持すること。 */
     private fun closeCurrentPart() {
         writer?.let { w ->
             val result = w.stop()
             val entries = chainRecorder?.finalizeChain(result.filePath, result.fileSizeBytes).orEmpty()
             val sidecarPath = writeChainSidecar(result.filePath, entries)
+            val markerPath = currentPartMarkerFile?.takeIf { it.exists() }?.absolutePath
             currentPartFilePath = ""
-            listener.onPartFinished(result.copy(chainSidecarPath = sidecarPath))
+            currentPartMarkerFile = null
+            listener.onPartFinished(result.copy(chainSidecarPath = sidecarPath, markerSidecarPath = markerPath))
         }
     }
 
@@ -276,8 +318,10 @@ class StereoAudioRecorder(
                         val clipResult = GainProcessor.applyGainFloat(buffer, read, effectiveChannelCount, gainDb)
                         if (clipResult.anyClipped) maybeAutoReduceGain()
                         recordClip(clipResult)
-                        writer?.writeFloatFrame(buffer, frames)
-                        maybeRotate()
+                        synchronized(markerLock) {
+                            writer?.let { it.writeFloatFrame(buffer, frames); partFramesWritten += frames }
+                            maybeRotate()
+                        }
                         lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelFloat(buffer, read).withClipState() }
                     }
                 }
@@ -291,8 +335,10 @@ class StereoAudioRecorder(
                         val clipResult = GainProcessor.applyGainShort(buffer, read, effectiveChannelCount, gainDb)
                         if (clipResult.anyClipped) maybeAutoReduceGain()
                         recordClip(clipResult)
-                        writer?.writeShortFrame(buffer, frames)
-                        maybeRotate()
+                        synchronized(markerLock) {
+                            writer?.let { it.writeShortFrame(buffer, frames); partFramesWritten += frames }
+                            maybeRotate()
+                        }
                         lastLevelEmit = maybeEmitLevel(lastLevelEmit) { computeLevelShort(buffer, read).withClipState() }
                     }
                 }
@@ -341,6 +387,7 @@ class StereoAudioRecorder(
         listener.onGainAutoReduced(reduced)
     }
 
+    /** 呼び出し側でmarkerLockを保持すること。 */
     private fun maybeRotate() {
         val w = writer ?: return
         if (w.bytesWritten() >= maxPartBytes) {
