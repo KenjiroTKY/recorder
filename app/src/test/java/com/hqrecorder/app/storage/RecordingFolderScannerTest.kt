@@ -1,6 +1,8 @@
 package com.hqrecorder.app.storage
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** SPEC.md 3.9 (issue #28): 保存先フォルダとの同期のうち、Android依存を持たない純粋なロジックの検証。 */
@@ -64,5 +66,16 @@ class RecordingFolderScannerTest {
             "20260802_120000_WAV48-24",
             RecordingFolderScanner.sidecarBaseName("20260802_120000_WAV48-24")
         )
+    }
+
+    /** TEST_SPEC.md 2.12.10: マーカーファイル等のサイドカーは録音として取り込まない。 */
+    @Test
+    fun `only wav and m4a files are imported as recordings`() {
+        assertTrue(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_WAV48-24.wav"))
+        assertTrue(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_AAC256_part2.M4A"))
+        assertFalse(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_WAV48-24_markers.txt"))
+        assertFalse(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_WAV48-24_part2_markers.txt"))
+        assertFalse(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_WAV48-24.wav.chain.json"))
+        assertFalse(RecordingFolderScanner.isRecordingAudioFileName("20260802_120000_WAV48-24.tsr"))
     }
 }

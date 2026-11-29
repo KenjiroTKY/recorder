@@ -2,6 +2,7 @@ package com.hqrecorder.app.storage
 
 import android.content.Context
 import android.net.Uri
+import com.hqrecorder.app.audio.MarkerLabelFormat
 import com.hqrecorder.app.audio.WavHeader
 import com.hqrecorder.app.certificate.custody.CustodyAction
 import com.hqrecorder.app.certificate.custody.CustodyLogManager
@@ -33,7 +34,9 @@ class RecordingSaver(
         val metadata: RecordingMetadata?,
         /** 今回新しく録音一覧へ登録した場合true(署名・TSA等の後処理の対象) */
         val isNewRecording: Boolean,
-        val errorMessage: String?
+        val errorMessage: String?,
+        /** 「今鳴った」マーカー(SPEC.md 3.13)の保存に失敗した場合のエラーメッセージ。音声の保存成否には影響しない */
+        val markerErrorMessage: String? = null
     ) {
         val isComplete: Boolean get() = failedParts == 0
     }
@@ -104,6 +107,7 @@ class RecordingSaver(
         var saved = 0
         var failed = 0
         var lastError: String? = null
+        var markerError: String? = null
         val readOnlyStatuses = mutableListOf<ReadOnlyStatus>()
 
         for (plan in toCopy) {
@@ -123,6 +127,8 @@ class RecordingSaver(
                 readOnlyStatuses += SafStorageManager.tryMakeReadOnly(dest)
                 val chainName = workspace.read(recordingId)?.parts?.get(plan.fileName)?.chainFileName
                 chainName?.let { saveChainSidecar(folderUri, File(dir, it)) }
+                saveMarkerSidecar(folderUri, File(dir, MarkerLabelFormat.markerFileNameForAudioFile(plan.fileName)))
+                    ?.let { markerError = it }
                 workspace.update(recordingId) { m ->
                     m.withPart(plan.fileName) { it.copy(savedUri = dest.toString(), copyingUri = null) }
                 }
@@ -143,7 +149,26 @@ class RecordingSaver(
 
         if (failed == 0) workspace.delete(recordingId)
 
-        return SaveOutcome(recordingId, saved, failed, metadata, isNew, lastError)
+        return SaveOutcome(recordingId, saved, failed, metadata, isNew, lastError, markerError)
+    }
+
+    /**
+     * partの「今鳴った」マーカー(`<partのベース名>_markers.txt`、SPEC.md 3.13)を保存先フォルダへコピーする。
+     * 押すたびに作業ファイルへ追記・flushしているため、強制終了後の回収でもファイルの実在から判定して保存できる。
+     * 音声本体の保存に付随するものとして、失敗しても音声の保存は成功扱いとし、作業ファイルは削除する(区間ハッシュチェーンと同じ)。
+     * @return 失敗した場合のエラーメッセージ。マーカーが無い・保存できた場合はnull
+     */
+    private fun saveMarkerSidecar(folderUri: Uri, markerFile: File): String? {
+        if (!markerFile.exists()) return null
+        val result = runCatching {
+            val dest = SafStorageManager.createFileInFolder(context, folderUri, markerFile.name, MarkerLabelFormat.MIME_TYPE)
+                ?: throw IllegalStateException("マーカーファイルを作成できません")
+            runCatching { SafStorageManager.copyLocalFileIntoUri(context, markerFile, dest) }
+                .onFailure { SafStorageManager.deleteDocument(context, dest) }
+                .getOrThrow()
+        }
+        markerFile.delete()
+        return result.exceptionOrNull()?.let { "マーカーの保存に失敗しました: ${it.message}" }
     }
 
     private fun saveChainSidecar(folderUri: Uri, chainFile: File) {

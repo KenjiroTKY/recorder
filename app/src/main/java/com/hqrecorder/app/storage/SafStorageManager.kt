@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import com.hqrecorder.app.audio.MarkerLabelFormat
 import com.hqrecorder.app.audio.RecordingFileNaming
 import java.io.File
 
@@ -120,6 +121,8 @@ object SafStorageManager {
         val audioFileName = DocumentFile.fromSingleUri(context, Uri.parse(recording.fileUri))?.name
         val folder = DocumentFile.fromTreeUri(context, Uri.parse(recording.folderUri))
         val chainDoc = audioFileName?.let { folder?.findFile("$it.chain.json") }
+        // 「今鳴った」マーカー(SPEC.md 3.13)は削除する音声ファイルに対応する分のみ削除する。
+        val markerDoc = audioFileName?.let { folder?.findFile(MarkerLabelFormat.markerFileNameForAudioFile(it)) }
 
         var allSucceeded = true
         for (uri in targets) {
@@ -128,8 +131,10 @@ object SafStorageManager {
                 allSucceeded = false
             }
         }
-        if (chainDoc != null && chainDoc.exists() && !chainDoc.delete()) {
-            allSucceeded = false
+        for (sidecar in listOf(chainDoc, markerDoc)) {
+            if (sidecar != null && sidecar.exists() && !sidecar.delete()) {
+                allSucceeded = false
+            }
         }
         return allSucceeded
     }
@@ -157,18 +162,16 @@ object SafStorageManager {
             ?: return RenameResult.InvalidName
         if (newBase == oldBase) return RenameResult.NoChange
 
-        // 対象パート(ベース名一致の `oldBase.ext` と `oldBase_partN.ext`)を収集する。
-        val partRegex = Regex("^" + Regex.escape(oldBase) + "(_part\\d+)?\\." + Regex.escape(ext) + "$")
-        val sources = files.filter { it.isFile && it.name?.let { n -> partRegex.matches(n) } == true }
-        if (sources.isEmpty()) return RenameResult.Failed
-        val sourceNames = sources.mapNotNull { it.name }.toSet()
-
-        // 改名後の名前を決め、既存ファイルとの同名衝突(改名対象自身を除く)を拒否する。
-        val plan = sources.map { doc ->
-            val name = doc.name!!
-            val suffix = name.removePrefix(oldBase).removeSuffix(".$ext") // "" または "_partN"
-            doc to "$newBase$suffix.$ext"
+        // 対象パート(`oldBase.ext` と `oldBase_partN.ext`)と、各partのマーカーファイル
+        // (`oldBase(_partN)?_markers.txt`、SPEC.md 3.13)を収集し、改名後の名前を決める。
+        val plan = files.filter { it.isFile }.mapNotNull { doc ->
+            val name = doc.name ?: return@mapNotNull null
+            RecordingFileNaming.renamedRelatedFileName(name, oldBase, newBase, ext)?.let { doc to it }
         }
+        if (plan.none { (_, target) -> target.endsWith(".$ext") }) return RenameResult.Failed
+        val sourceNames = plan.mapNotNull { (doc, _) -> doc.name }.toSet()
+
+        // 既存ファイルとの同名衝突(改名対象自身を除く)を拒否する。
         val existingNames = files.mapNotNull { it.name }.toSet()
         if (plan.any { (_, target) -> target !in sourceNames && target in existingNames }) {
             return RenameResult.Collision

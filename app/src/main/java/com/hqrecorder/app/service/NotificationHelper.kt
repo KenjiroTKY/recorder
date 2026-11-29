@@ -27,18 +27,27 @@ class NotificationHelper(private val context: Context) {
         }
     }
 
-    fun buildNotification(state: RecordingState, elapsedMs: Long): Notification {
+    /** @param markerCount その録音の「今鳴った」マーカー件数（SPEC.md 3.13）。本文の経過時間の後ろに表示する。 */
+    fun buildNotification(state: RecordingState, elapsedMs: Long, markerCount: Int = 0): Notification {
+        val contentText = formatElapsed(elapsedMs) + "  " +
+            context.getString(R.string.notification_marker_count, markerCount)
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(context.getString(R.string.notification_recording_title))
-            .setContentText(formatElapsed(elapsedMs))
+            .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(openAppIntent())
 
         when (state) {
-            RecordingState.RECORDING -> builder.addAction(
-                0, context.getString(R.string.action_pause), servicePendingIntent(RecordingService.ACTION_PAUSE)
-            )
+            RecordingState.RECORDING -> {
+                builder.addAction(
+                    0, context.getString(R.string.action_pause), servicePendingIntent(RecordingService.ACTION_PAUSE)
+                )
+                // マーカーはRECORDING中のみ操作可能（SPEC.md 3.13）。
+                builder.addAction(
+                    0, context.getString(R.string.action_marker), servicePendingIntent(RecordingService.ACTION_MARKER)
+                )
+            }
             RecordingState.PAUSED -> builder.addAction(
                 0, context.getString(R.string.action_resume), servicePendingIntent(RecordingService.ACTION_RESUME)
             )

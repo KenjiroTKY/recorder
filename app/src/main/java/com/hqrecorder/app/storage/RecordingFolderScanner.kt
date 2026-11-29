@@ -43,8 +43,8 @@ object RecordingFolderScanner {
             for (doc in files) {
                 if (!doc.isFile) continue
                 val name = doc.name ?: continue
+                if (!isRecordingAudioFileName(name)) continue
                 val ext = name.substringAfterLast('.', "").lowercase()
-                if (ext !in AUDIO_EXTENSIONS) continue
 
                 val fileUriString = doc.uri.toString()
                 foundFileUris += fileUriString
@@ -56,6 +56,13 @@ object RecordingFolderScanner {
 
         return ScanResult(imported, computeMissingIds(existing, scannedFolderUris, foundFileUris))
     }
+
+    /**
+     * 録音ファイルとして取り込む対象か(拡張子が `.wav`/`.m4a`)。サイドカー(`.tsr`・`.chain.json`・
+     * 「今鳴った」マーカーの `_markers.txt`(SPEC.md 3.13)等)は取り込まない。
+     */
+    fun isRecordingAudioFileName(fileName: String): Boolean =
+        fileName.substringAfterLast('.', "").lowercase() in AUDIO_EXTENSIONS
 
     /** 走査済みフォルダ配下にありながら実ファイルが見つからなかった既存録音のIDを返す(SPEC.md 3.9)。 */
     fun computeMissingIds(

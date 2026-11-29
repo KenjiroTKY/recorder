@@ -8,6 +8,8 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import com.hqrecorder.app.HqRecorderApp
 import com.hqrecorder.app.audio.AudioFileWriterResult
 import com.hqrecorder.app.audio.AudioFocusAction
@@ -39,6 +41,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -61,7 +64,9 @@ data class RecordingUiState(
      */
     val autoGainReductionDb: Float? = null,
     /** 停止後の保存処理(STOPPING)の進捗(0〜100)。保存中以外はnull(SPEC.md 3.4.1)。 */
-    val saveProgressPercent: Int? = null
+    val saveProgressPercent: Int? = null,
+    /** その録音の「今鳴った」マーカー件数（全part通し、SPEC.md 3.13、issue #41）。 */
+    val markerCount: Int = 0
 )
 
 class RecordingService : Service(), RecorderListener {
@@ -113,6 +118,7 @@ class RecordingService : Service(), RecorderListener {
             ACTION_PAUSE -> pauseRecording()
             ACTION_RESUME -> resumeRecording()
             ACTION_STOP -> stopRecording()
+            ACTION_MARKER -> addMarker()
         }
         return START_NOT_STICKY
     }
@@ -240,7 +246,7 @@ class RecordingService : Service(), RecorderListener {
                     _uiState.value = _uiState.value.copy(elapsedMs = elapsed)
                     notificationHelper.notify(
                         NOTIFICATION_ID,
-                        notificationHelper.buildNotification(RecordingState.RECORDING, elapsed)
+                        notificationHelper.buildNotification(RecordingState.RECORDING, elapsed, _uiState.value.markerCount)
                     )
                 }
                 delay(500)
@@ -267,8 +273,36 @@ class RecordingService : Service(), RecorderListener {
         _uiState.value = _uiState.value.copy(state = RecordingState.PAUSED)
         notificationHelper.notify(
             NOTIFICATION_ID,
-            notificationHelper.buildNotification(RecordingState.PAUSED, _uiState.value.elapsedMs)
+            notificationHelper.buildNotification(RecordingState.PAUSED, _uiState.value.elapsedMs, _uiState.value.markerCount)
         )
+    }
+
+    /**
+     * 「今鳴った」マーカーを記録する（SPEC.md 3.13、issue #41）。RECORDING中のみ有効。
+     * part切り替え中はファイル処理の完了を待つため、メインスレッドを塞がないようIOスレッドで実行する。
+     */
+    fun addMarker() {
+        if (_uiState.value.state != RecordingState.RECORDING) return
+        val activeRecorder = recorder ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            val count = activeRecorder.addMarker() ?: return@launch
+            if (recorder !== activeRecorder) return@launch
+            _uiState.update { it.copy(markerCount = count) }
+            vibrateShort()
+            val state = _uiState.value
+            if (state.state == RecordingState.RECORDING || state.state == RecordingState.PAUSED) {
+                notificationHelper.notify(
+                    NOTIFICATION_ID,
+                    notificationHelper.buildNotification(state.state, state.elapsedMs, count)
+                )
+            }
+        }
+    }
+
+    private fun vibrateShort() {
+        val vibrator = getSystemService(Vibrator::class.java) ?: return
+        if (!vibrator.hasVibrator()) return
+        runCatching { vibrator.vibrate(VibrationEffect.createOneShot(MARKER_VIBRATION_MS, VibrationEffect.DEFAULT_AMPLITUDE)) }
     }
 
     private fun resumeRecordingInternal() {
@@ -374,10 +408,12 @@ class RecordingService : Service(), RecorderListener {
             }
         }
 
-        if (outcome.isComplete) return null
+        // 「今鳴った」マーカー（SPEC.md 3.13）はRecordingSaverが各partと一緒に保存先へコピーする。
+        if (outcome.isComplete) return outcome.markerErrorMessage
         return "保存できなかった部分があります（${outcome.failedParts}件）。" +
             "録音データはアプリ内に残してあり、録音一覧を開くと保存し直します。" +
-            (outcome.errorMessage?.let { "\n原因: $it" } ?: "")
+            (outcome.errorMessage?.let { "\n原因: $it" } ?: "") +
+            (outcome.markerErrorMessage?.let { "\n$it" } ?: "")
     }
 
     /**
@@ -508,5 +544,7 @@ class RecordingService : Service(), RecorderListener {
         const val ACTION_PAUSE = "com.hqrecorder.app.action.PAUSE"
         const val ACTION_RESUME = "com.hqrecorder.app.action.RESUME"
         const val ACTION_STOP = "com.hqrecorder.app.action.STOP"
+        const val ACTION_MARKER = "com.hqrecorder.app.action.MARKER"
+        private const val MARKER_VIBRATION_MS = 50L
     }
 }

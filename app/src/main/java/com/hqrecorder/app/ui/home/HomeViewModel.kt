@@ -44,6 +44,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeRecording() = controller.resume()
     fun stopRecording() = controller.stop()
 
+    /** 「今鳴った」マーカー（SPEC.md 3.13、issue #41）。 */
+    fun addMarker() = controller.addMarker()
+
     /** 録音せずレベル確認だけを行うモニタリングを開始する（SPEC.md 3.12、issue #31）。保存先フォルダ未設定でも可能。 */
     fun startMonitoring() {
         controller.startMonitoring(settings.value.quality, settings.value.certificateEnabled)

@@ -12,7 +12,9 @@ data class AudioFileWriterResult(
     val filePath: String,
     val durationMs: Long,
     val fileSizeBytes: Long,
-    val chainSidecarPath: String? = null
+    val chainSidecarPath: String? = null,
+    /** このpartの「今鳴った」マーカーファイル（SPEC.md 3.13）。マーカーが1件も無ければnull。 */
+    val markerSidecarPath: String? = null
 )
 
 /** 長時間録音でファイル分割された各パートの再生時間・サイズを1件分に合算する（SPEC.md 3.4）。 */
